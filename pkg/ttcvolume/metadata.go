@@ -617,14 +617,31 @@ func applyMetadataOps(state *branchMetadata, ops []metadataOp) error {
 			if op.Number == 0 {
 				return errors.New("invalid delete-inode operation")
 			}
+			inode, known := state.inodes[op.Number]
+			directory, loaded := state.directories[op.Number], state.loadedDirectories[op.Number]
 			delete(state.inodes, op.Number)
 			state.deletedInodes[op.Number] = true
 			delete(state.directories, op.Number)
 			delete(state.loadedDirectories, op.Number)
-			for key := range state.entries {
-				if key.Parent == op.Number {
+			// The deleted inode's entries go with it. Find them without
+			// scanning every entry the branch holds, which made each unlink
+			// cost as much as the namespace and deleting a tree quadratic.
+			switch {
+			case known && inode.Type != "directory":
+				// Only a directory has entries.
+			case loaded:
+				// A loaded directory's entries are all in directory.
+				for name := range directory {
+					key := metadataEntryKey{Parent: op.Number, Name: name}
 					delete(state.entries, key)
 					state.deletedEntries[key] = true
+				}
+			default:
+				for key := range state.entries {
+					if key.Parent == op.Number {
+						delete(state.entries, key)
+						state.deletedEntries[key] = true
+					}
 				}
 			}
 		case metadataSetEntry:

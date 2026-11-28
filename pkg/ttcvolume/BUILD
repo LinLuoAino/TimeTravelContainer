@@ -34,6 +34,7 @@ go_test(
     size = "medium",
     srcs = [
         "adopt_test.go",
+        "metadata_delete_test.go",
         "remote_test.go",
         "repository_test.go",
         "sync_test.go",

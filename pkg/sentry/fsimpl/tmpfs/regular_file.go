@@ -1499,6 +1499,17 @@ func (rf *regularFile) preadDisk(ctx context.Context, dst usermem.IOSequence, of
 	if err != nil {
 		return 0, err, false
 	}
+	// Reads end at the file's size, not its object's: a sandbox that died
+	// leaves an object longer than its file where the volume never recorded
+	// a write's growth, and reads returned those bytes past st_size. Writes
+	// set the size before they release diskIOMu.
+	size := int64(rf.size.Load())
+	if offset >= size {
+		return 0, io.EOF, true
+	}
+	if rem := size - offset; dst.NumBytes() > rem {
+		dst = dst.TakeFirst64(rem)
+	}
 	bounce, buf := getDiskBounceBuffer(dst.NumBytes())
 	defer diskBounceBufferPool.Put(bounce)
 	for dst.NumBytes() != 0 {

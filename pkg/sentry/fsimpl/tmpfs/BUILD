@@ -174,6 +174,7 @@ go_test(
     size = "small",
     srcs = [
         "atime_test.go",
+        "disk_read_test.go",
         "disk_volume_test.go",
         "fdatasync_test.go",
         "pipe_test.go",

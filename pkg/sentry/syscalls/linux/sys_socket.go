@@ -668,10 +668,12 @@ func RecvMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	}
 
 	// Same as recvfrom: a task parked in recvmsg is waiting, and who it is
-	// waiting for is the question.
-	t.SetWaitInfo("recv", []int32{fd}, classifyWaitFDs(t, []int32{fd}, []*vfs.FileDescription{file}, false), -1)
+	// waiting for is the question. A call that cannot block is not.
+	if flags&linux.MSG_DONTWAIT == 0 {
+		t.SetWaitInfo("recv", []int32{fd}, classifyWaitFDs(t, []int32{fd}, []*vfs.FileDescription{file}, false), -1)
+		defer t.ClearWaitInfo()
+	}
 	n, err := recvSingleMsg(t, s, msgPtr, flags, haveDeadline, deadline)
-	t.ClearWaitInfo()
 	return n, nil, err
 }
 
@@ -938,10 +940,17 @@ func recvFrom(t *kernel.Task, fd int32, bufPtr hostarch.Addr, bufLen uint64, fla
 	// a task waiting for something, and which something it is — a peer in this
 	// sandbox or a machine elsewhere — is the whole question an observer is
 	// trying to answer. Without this, a display server waiting on its client
-	// looks the same as one doing work.
-	t.SetWaitInfo("recv", []int32{fd}, classifyWaitFDs(t, []int32{fd}, []*vfs.FileDescription{file}, false), -1)
+	// looks the same as one doing work. A call that cannot block, as a
+	// server's on a non-blocking socket, is not waiting, and classifying its
+	// socket on every call cost it more than the call.
+	waits := flags&linux.MSG_DONTWAIT == 0
+	if waits {
+		t.SetWaitInfo("recv", []int32{fd}, classifyWaitFDs(t, []int32{fd}, []*vfs.FileDescription{file}, false), -1)
+	}
 	n, _, sender, senderLen, cm, e := s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, nameLenPtr != 0, 0)
-	t.ClearWaitInfo()
+	if waits {
+		t.ClearWaitInfo()
+	}
 	cm.Release(t)
 	if e != nil {
 		return 0, linuxerr.ConvertIntr(e.ToError(), linuxerr.ERESTARTSYS)

@@ -230,13 +230,6 @@ func epollWaitUntil(t *kernel.Task, epfd int32, eventsAddr hostarch.Addr, maxEve
 		return 0, linuxerr.EINVAL
 	}
 
-	// Record what this wait is actually for. The syscall number says only that
-	// the task called epoll_wait; the registered descriptors and the deadline
-	// are what distinguish an idle prompt from an outstanding socket read.
-	interested, files := ep.InterestedFDs()
-	t.SetWaitInfo("epoll", interested, classifyWaitFDs(t, interested, files, true), timeoutInNanos)
-	defer t.ClearWaitInfo()
-
 	// Allocate space for a few events on the stack for the common case in
 	// which we don't have too many events.
 	var (
@@ -268,6 +261,15 @@ func epollWaitUntil(t *kernel.Task, epfd int32, eventsAddr hostarch.Addr, maxEve
 				return 0, err
 			}
 			defer epfile.EventUnregister(&w)
+			// Record what this wait is actually for. The syscall number says
+			// only that the task called epoll_wait; the registered descriptors
+			// and the deadline are what distinguish an idle prompt from an
+			// outstanding socket read. Only a wait that may block records it:
+			// classifying every registered descriptor cost a busy server more
+			// than its wait did, on every call that found events ready.
+			interested, files := ep.InterestedFDs()
+			t.SetWaitInfo("epoll", interested, classifyWaitFDs(t, interested, files, true), timeoutInNanos)
+			defer t.ClearWaitInfo()
 		} else {
 			if err := t.BlockWithDeadline(ch, timeoutInNanos > 0, deadline); err != nil {
 				if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {

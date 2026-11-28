@@ -112,36 +112,6 @@ func releaseState(t *kernel.Task, state []pollState) {
 // pollBlock returns the remaining timeout, which is always 0 on a timeout; and 0 or
 // positive if interrupted by a signal.
 func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.Duration, uintptr, error) {
-	// Record which descriptors this wait is for. select() reaches here too,
-	// having built the same array from its bitmaps, so both are covered.
-	// Without this a shell waiting at its prompt and one waiting on a pipe are
-	// the same syscall with nothing to tell them apart.
-	timeoutNS := int64(-1)
-	if timeout >= 0 {
-		timeoutNS = int64(timeout)
-	}
-	if len(pfd) != 0 {
-		fds := make([]int32, 0, len(pfd))
-		for i := range pfd {
-			fds = append(fds, pfd[i].FD)
-		}
-		t.SetWaitInfo("poll", fds, classifyWaitFDs(t, fds, nil, true), timeoutNS)
-		defer t.ClearWaitInfo()
-	} else if timeout != 0 {
-		// select() and poll() with nothing to watch: a portable sleep, and one
-		// that is used. A Qt-based tool shell keeps a thread here for its
-		// timers, and reporting nothing for it made that thread
-		// indistinguishable from a task this runtime knows nothing about —
-		// which is what a reader has to assume when it is told nothing.
-		//
-		// Named rather than left blank. What it wakes on is a deadline and no
-		// descriptor, and saying so is the difference between "asleep" and "no
-		// information", which are not the same answer to "is this program
-		// working".
-		t.SetWaitInfo("sleep", nil, nil, timeoutNS)
-		defer t.ClearWaitInfo()
-	}
-
 	var ch chan struct{}
 	if timeout != 0 {
 		ch = make(chan struct{}, 1)
@@ -166,6 +136,39 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 
 	if timeout == 0 {
 		return timeout, n, nil
+	}
+	if n == 0 {
+		// Record which descriptors this wait is for. select() reaches here
+		// too, having built the same array from its bitmaps, so both are
+		// covered. Without this a shell waiting at its prompt and one waiting
+		// on a pipe are the same syscall with nothing to tell them apart. Only
+		// a wait that blocks records it: classifying the descriptors costs
+		// more than a poll that finds one ready.
+		timeoutNS := int64(-1)
+		if timeout >= 0 {
+			timeoutNS = int64(timeout)
+		}
+		if len(pfd) != 0 {
+			fds := make([]int32, 0, len(pfd))
+			for i := range pfd {
+				fds = append(fds, pfd[i].FD)
+			}
+			t.SetWaitInfo("poll", fds, classifyWaitFDs(t, fds, nil, true), timeoutNS)
+			defer t.ClearWaitInfo()
+		} else if timeout != 0 {
+			// select() and poll() with nothing to watch: a portable sleep, and one
+			// that is used. A Qt-based tool shell keeps a thread here for its
+			// timers, and reporting nothing for it made that thread
+			// indistinguishable from a task this runtime knows nothing about —
+			// which is what a reader has to assume when it is told nothing.
+			//
+			// Named rather than left blank. What it wakes on is a deadline and no
+			// descriptor, and saying so is the difference between "asleep" and "no
+			// information", which are not the same answer to "is this program
+			// working".
+			t.SetWaitInfo("sleep", nil, nil, timeoutNS)
+			defer t.ClearWaitInfo()
+		}
 	}
 
 	haveTimeout := timeout >= 0

@@ -134,6 +134,7 @@ go_library(
     name = "vfs",
     srcs = [
         "anonfs.go",
+        "atime.go",
         "context.go",
         "debug_impl.go",
         "debug_testonly.go",

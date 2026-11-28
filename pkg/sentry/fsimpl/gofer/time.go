@@ -31,10 +31,13 @@ func (d *dentry) touchAtime(mnt *vfs.Mount) {
 	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
 		return
 	}
+	now := d.inode.fs.clock.Now().Nanoseconds()
+	if !vfs.RelatimeUpdate(d.inode.atime.Load(), d.inode.mtime.Load(), d.inode.ctime.Load(), now) {
+		return
+	}
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return
 	}
-	now := d.inode.fs.clock.Now().Nanoseconds()
 	d.inode.metadataMu.Lock()
 	d.inode.atime.Store(now)
 	d.inode.atimeDirty.Store(1)
@@ -47,10 +50,13 @@ func (d *dentry) touchAtimeLocked(mnt *vfs.Mount) {
 	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
 		return
 	}
+	now := d.inode.fs.clock.Now().Nanoseconds()
+	if !vfs.RelatimeUpdate(d.inode.atime.Load(), d.inode.mtime.Load(), d.inode.ctime.Load(), now) {
+		return
+	}
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return
 	}
-	now := d.inode.fs.clock.Now().Nanoseconds()
 	d.inode.atime.Store(now)
 	d.inode.atimeDirty.Store(1)
 	mnt.EndWrite()

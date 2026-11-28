@@ -1366,10 +1366,13 @@ func (i *inode) touchAtime(mnt *vfs.Mount) {
 	if mnt.Options().Flags.NoATime {
 		return
 	}
+	now := i.fs.clock.Now().Nanoseconds()
+	if !vfs.RelatimeUpdate(i.atime.Load(), i.mtime.Load(), i.ctime.Load(), now) {
+		return
+	}
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return
 	}
-	now := i.fs.clock.Now().Nanoseconds()
 	i.mu.Lock()
 	i.atime.Store(now)
 	i.markDiskMetadataDirty()

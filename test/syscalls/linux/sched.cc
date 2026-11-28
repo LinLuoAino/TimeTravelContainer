@@ -209,6 +209,50 @@ TEST(SchedSetschedulerTest, RealTimeWithoutPrivilege) {
   EXPECT_THAT(InForkedProcess(child), IsPosixErrorOkAndHolds(0));
 }
 
+TEST(SchedRRGetIntervalTest, Succeeds) {
+  for (pid_t pid : {0, getpid()}) {
+    struct timespec ts = {.tv_sec = -1, .tv_nsec = -1};
+    ASSERT_THAT(sched_rr_get_interval(pid, &ts), SyscallSucceeds());
+    // Linux reports the slice of the policy, a fraction of a second.
+    EXPECT_EQ(ts.tv_sec, 0);
+    EXPECT_GE(ts.tv_nsec, 0);
+    EXPECT_LT(ts.tv_nsec, 1000000000);
+  }
+}
+
+TEST(SchedRRGetIntervalTest, InvalidPIDReturnsEINVAL) {
+  struct timespec ts;
+  EXPECT_THAT(sched_rr_get_interval(-1, &ts), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(SchedRRGetIntervalTest, ImpossiblePIDReturnsESRCH) {
+  struct timespec ts;
+  EXPECT_THAT(sched_rr_get_interval(kImpossiblePID, &ts),
+              SyscallFailsWithErrno(ESRCH));
+}
+
+TEST(SchedRRGetIntervalTest, BadAddressReturnsEFAULT) {
+  EXPECT_THAT(sched_rr_get_interval(0, nullptr), SyscallFailsWithErrno(EFAULT));
+}
+
+// SCHED_RR has a quantum, SCHED_FIFO none.
+TEST(SchedRRGetIntervalTest, RealTime) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(schedulerCleanup());
+
+  struct sched_param param = {.sched_priority = 1};
+  ASSERT_THAT(sched_setscheduler(0, SCHED_RR, &param), SyscallSucceeds());
+  struct timespec ts = {};
+  ASSERT_THAT(sched_rr_get_interval(0, &ts), SyscallSucceeds());
+  EXPECT_TRUE(ts.tv_sec > 0 || ts.tv_nsec > 0);
+
+  ASSERT_THAT(sched_setscheduler(0, SCHED_FIFO, &param), SyscallSucceeds());
+  ts = {.tv_sec = -1, .tv_nsec = -1};
+  ASSERT_THAT(sched_rr_get_interval(0, &ts), SyscallSucceeds());
+  EXPECT_EQ(ts.tv_sec, 0);
+  EXPECT_EQ(ts.tv_nsec, 0);
+}
+
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
   struct sched_attr attr = {};
   EXPECT_THAT(sched_setattr(-1, &attr, 0), SyscallFailsWithErrno(EINVAL));

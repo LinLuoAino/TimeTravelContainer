@@ -18,6 +18,8 @@
 package linux
 
 import (
+	"time"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -161,6 +163,37 @@ func SchedGetscheduler(t *kernel.Task, sysno uintptr, args arch.SyscallArguments
 		policy |= linux.SCHED_RESET_ON_FORK
 	}
 	return policy, nil, nil
+}
+
+// schedRRTimeslice is SCHED_RR's quantum, Linux's RR_TIMESLICE.
+const schedRRTimeslice = 100 * time.Millisecond
+
+// schedFairSlice is the slice that sched_rr_get_interval reports for the
+// policies that Linux's fair class schedules. Linux reports a slice that
+// depends on the run queue's load, rounded to jiffies; the Sentry, which
+// schedules no slices, reports one jiffy at Linux's default HZ, 250.
+const schedFairSlice = 4 * time.Millisecond
+
+// SchedRRGetInterval implements linux syscall sched_rr_get_interval(2), as
+// kernel/sched/syscalls.c:sched_rr_get_interval: the quantum of SCHED_RR,
+// none for SCHED_FIFO, and a slice for the others.
+func SchedRRGetInterval(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
+	task, err := schedTask(t, kernel.ThreadID(args[0].Int()))
+	if err != nil {
+		return 0, nil, err
+	}
+	var interval time.Duration
+	switch task.SchedPolicy().Policy {
+	case linux.SCHED_RR:
+		interval = schedRRTimeslice
+	case linux.SCHED_FIFO:
+		interval = 0
+	default:
+		interval = schedFairSlice
+	}
+	ts := linux.NsecToTimespec(interval.Nanoseconds())
+	_, err = ts.CopyOut(t, args[1].Pointer())
+	return 0, nil, err
 }
 
 // SchedSetscheduler implements linux syscall sched_setscheduler(2).

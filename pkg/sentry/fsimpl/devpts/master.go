@@ -243,10 +243,12 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		return mfd.t.ld.setTermio(t, args, false /* flushInput */)
 	case linux.TCSETAF:
 		return mfd.t.ld.setTermio(t, args, true /* flushInput */)
-	case linux.TCSBRK:
-		// TCSBRK with arg != 0 is tcdrain, which waits for output to
-		// drain. For a pty with no real hardware, this is a no-op.
-		// TCSBRK with arg == 0 sends a break, also a no-op for ptys.
+	case linux.TCSBRK, linux.TCSBRKP, linux.TIOCSBRK, linux.TIOCCBRK:
+		// A pty has no line to send a break on and no hardware to drain
+		// output to. As Linux, whose pty driver has no break_ctl,
+		// sending a break (TCSBRK with arg 0; TCSBRKP, glibc's
+		// tcsendbreak with a duration; TIOCSBRK and TIOCCBRK) and
+		// draining output (TCSBRK with arg != 0, tcdrain) do nothing.
 		return 0, nil
 	case linux.TCFLSH:
 		return 0, mfd.t.ld.tcFlush(masterEndpoint, args[2].Uint())
@@ -377,9 +379,6 @@ func (mfd *masterFileDescription) Stat(ctx context.Context, opts vfs.StatOptions
 func maybeEmitUnimplementedEvent(ctx context.Context, sysno uintptr, cmd uint32) {
 	switch cmd {
 	case linux.TIOCSETD,
-		linux.TIOCSBRK,
-		linux.TIOCCBRK,
-		linux.TCSBRKP,
 		linux.TIOCSTI,
 		linux.TIOCCONS,
 		linux.FIONBIO,

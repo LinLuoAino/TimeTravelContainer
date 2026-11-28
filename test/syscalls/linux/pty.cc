@@ -2673,6 +2673,18 @@ TEST_F(PtyTest, TCSBRKSucceeds) {
   EXPECT_THAT(ioctl(replica_.get(), TCSBRK, 1), SyscallSucceeds());
 }
 
+// TCSBRKP, glibc's tcsendbreak with a duration, and TIOCSBRK and TIOCCBRK,
+// which turn a break on and off, are likewise no-ops.
+TEST_F(PtyTest, BreaksSucceed) {
+  for (int fd : {master_.get(), replica_.get()}) {
+    EXPECT_THAT(ioctl(fd, TCSBRKP, 0), SyscallSucceeds());
+    EXPECT_THAT(ioctl(fd, TCSBRKP, 1), SyscallSucceeds());
+    EXPECT_THAT(ioctl(fd, TIOCSBRK), SyscallSucceeds());
+    EXPECT_THAT(ioctl(fd, TIOCCBRK), SyscallSucceeds());
+  }
+  EXPECT_THAT(tcsendbreak(replica_.get(), 1), SyscallSucceeds());
+}
+
 // TCFLSH ioctl should flush the appropriate queues.
 TEST_F(PtyTest, TCFLSHFlushesInput) {
   DisableCanonicalAndEcho();

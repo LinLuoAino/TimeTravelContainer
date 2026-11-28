@@ -170,11 +170,16 @@ func (cache *fileCache) copyOnWriteLocked(ctx context.Context, fs *filesystem, m
 			continue
 		}
 		cowRange := cowSeg.Range().Intersect(mr)
-		cowSeg = cache.cow.Isolate(cowSeg, cowRange)
 		dataSeg := cache.data.FindSegment(cowRange.Start)
-		if !dataSeg.Ok() || !dataSeg.Range().IsSupersetOf(cowRange) {
+		if !dataSeg.Ok() {
 			return fmt.Errorf("FUSE live-fork CoW range %v has no cache segment", cowRange)
 		}
+		// The two sets map the same pages, but need not split them at the
+		// same offsets (see tmpfs's regularFile.copyOnWriteLocked): copy what
+		// this cache segment holds; the CoW range's rest is the next
+		// iteration's.
+		cowRange = cowRange.Intersect(dataSeg.Range())
+		cowSeg = cache.cow.Isolate(cowSeg, cowRange)
 		dataSeg = cache.data.Isolate(dataSeg, cowRange)
 		oldRange := dataSeg.FileRange()
 		newRange, err := fs.mf.Allocate(cowRange.Length(), pgalloc.AllocOpts{

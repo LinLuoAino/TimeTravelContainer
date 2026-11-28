@@ -177,6 +177,76 @@ func TestFileCacheLiveForkCopyOnWrite(t *testing.T) {
 	}
 }
 
+// A live fork's cache copies its shared pages on first use. Its data and CoW
+// sets map the same pages but need not split them alike: CoW merges what data
+// may hold as two segments, and a copy across them failed ("CoW range has no
+// cache segment").
+func TestFileCacheLiveForkCopyOnWriteAcrossSegments(t *testing.T) {
+	system := setup(t)
+	mf := pgalloc.MemoryFileFromContext(system.Ctx)
+	cache := &fileCache{}
+	defer cache.dropAll(mf)
+
+	fr, err := mf.Allocate(2*hostarch.PageSize, pgalloc.AllocOpts{
+		Kind: usage.PageCache,
+		Mode: pgalloc.AllocateAndWritePopulate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(bytes.Repeat([]byte{'x'}, hostarch.PageSize), bytes.Repeat([]byte{'y'}, hostarch.PageSize)...)
+	ims, err := mf.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(want))); err != nil || n != uint64(len(want)) {
+		t.Fatalf("initializing cache: n=%d err=%v", n, err)
+	}
+	cache.data.InsertWithoutMerging(cache.data.FindGap(0), memmap.MappableRange{Start: 0, End: hostarch.PageSize}, fr.Start)
+	cache.data.InsertWithoutMerging(cache.data.FindGap(hostarch.PageSize), memmap.MappableRange{Start: hostarch.PageSize, End: 2 * hostarch.PageSize}, fr.Start+hostarch.PageSize)
+	cache.prepareLiveFork()
+
+	both := memmap.MappableRange{Start: 0, End: 2 * hostarch.PageSize}
+	cache.dataMu.Lock()
+	if seg := cache.cow.FindSegment(0); !seg.Ok() || seg.Range() != both {
+		cache.dataMu.Unlock()
+		t.Fatalf("the cache's CoW set does not merge its two pages: %v", seg.Range())
+	}
+	err = cache.copyOnWriteLocked(system.Ctx, &filesystem{mf: mf}, both)
+	empty := cache.cow.IsEmpty()
+	// The MemoryFile offset of each of the cache's two pages.
+	var copied [2]uint64
+	for i := range copied {
+		mr := memmap.MappableRange{Start: uint64(i) * hostarch.PageSize, End: uint64(i+1) * hostarch.PageSize}
+		copied[i] = cache.data.FindSegment(mr.Start).FileRangeOf(mr).Start
+	}
+	cache.dataMu.Unlock()
+	if err != nil {
+		t.Fatalf("copyOnWriteLocked across two cache segments: %v", err)
+	}
+	if !empty {
+		t.Error("copyOnWriteLocked left CoW ranges")
+	}
+	var got []byte
+	for i, off := range copied {
+		if off == fr.Start+uint64(i)*hostarch.PageSize {
+			t.Errorf("page %d still maps the page it shared, %#x", i, off)
+		}
+		ims, err := mf.MapInternal(memmap.FileRange{Start: off, End: off + hostarch.PageSize}, hostarch.Read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, hostarch.PageSize)
+		if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(b)), ims); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, b...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Error("the copy changed the cache's contents")
+	}
+}
+
 func TestLiveForkFilesystemEligibilityDistinguishesTransport(t *testing.T) {
 	conn := &connection{}
 	conn.fuseConn = &deviceConn{conn: conn}

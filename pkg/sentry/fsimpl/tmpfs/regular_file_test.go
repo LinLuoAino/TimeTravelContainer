@@ -316,6 +316,68 @@ func TestLiveForkCopyOnWriteRemovesFinalRange(t *testing.T) {
 	}
 }
 
+// The data and CoW sets of a fork's file map the same pages but need not split
+// them alike: a fork's rehydrated child had a page pair as two data segments
+// and one CoW segment, and the first access to the pair failed ("CoW range has
+// no data segment"), which the guest saw as EFAULT.
+func TestLiveForkCopyOnWriteAcrossDataSegments(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+
+	data := append(bytes.Repeat([]byte{'a'}, hostarch.PageSize), bytes.Repeat([]byte{'b'}, hostarch.PageSize)...)
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(data), 0, vfs.WriteOptions{}); err != nil || n != int64(len(data)) {
+		t.Fatalf("initial PWrite: n=%d err=%v", n, err)
+	}
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	mustPrepareLiveFork(t, rf, true /* share */)
+
+	both := memmap.MappableRange{Start: 0, End: 2 * hostarch.PageSize}
+	rf.dataMu.Lock()
+	cowSeg := rf.cow.FindSegment(0)
+	if !cowSeg.Ok() || cowSeg.Range() != both {
+		rf.dataMu.Unlock()
+		t.Skipf("the file's two pages are not one CoW segment: %v", cowSeg.Range())
+	}
+	// pages returns the MemoryFile offset of each of the file's two pages.
+	pages := func() [2]uint64 {
+		var offsets [2]uint64
+		for i := range offsets {
+			seg := rf.data.FindSegment(uint64(i) * hostarch.PageSize)
+			offsets[i] = seg.FileRangeOf(memmap.MappableRange{Start: uint64(i) * hostarch.PageSize, End: uint64(i+1) * hostarch.PageSize}).Start
+		}
+		return offsets
+	}
+	shared := pages()
+	rf.data.Isolate(rf.data.FindSegment(0), memmap.MappableRange{Start: 0, End: hostarch.PageSize})
+	err = rf.copyOnWriteLocked(ctx, both)
+	empty := rf.cow == nil
+	copied := pages()
+	rf.dataMu.Unlock()
+	if err != nil {
+		t.Fatalf("copyOnWriteLocked across two data segments: %v", err)
+	}
+	if !empty {
+		t.Error("copyOnWriteLocked left CoW ranges")
+	}
+	for i := range copied {
+		if copied[i] == shared[i] {
+			t.Errorf("page %d still maps the page it shared, %#x", i, shared[i])
+		}
+	}
+	got := make([]byte, len(data))
+	if n, err := fd.PRead(ctx, usermem.BytesIOSequence(got), 0, vfs.ReadOptions{}); err != nil || n != int64(len(got)) {
+		t.Fatalf("PRead after the copy: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Error("the copy changed the file's contents")
+	}
+}
+
 // Test that we can write some data to a file and read it back.`
 func TestSimpleWriteRead(t *testing.T) {
 	ctx := contexttest.Context(t)

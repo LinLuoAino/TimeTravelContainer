@@ -662,11 +662,16 @@ func (rf *regularFile) copyOnWriteLocked(ctx context.Context, mr memmap.Mappable
 			continue
 		}
 		cowRange := cowSeg.Range().Intersect(mr)
-		cowSeg = rf.cow.Isolate(cowSeg, cowRange)
 		dataSeg := rf.data.FindSegment(cowRange.Start)
-		if !dataSeg.Ok() || !dataSeg.Range().IsSupersetOf(cowRange) {
+		if !dataSeg.Ok() {
 			return fmt.Errorf("tmpfs live-fork CoW range %v has no data segment", cowRange)
 		}
+		// The two sets map the same pages, but need not split them at the
+		// same offsets: data may hold as two segments what CoW merged into
+		// one, as a fork's rehydrated child's did. Copy what this data
+		// segment holds; the CoW range's rest is the next iteration's.
+		cowRange = cowRange.Intersect(dataSeg.Range())
+		cowSeg = rf.cow.Isolate(cowSeg, cowRange)
 		dataSeg = rf.data.Isolate(dataSeg, cowRange)
 		oldRange := dataSeg.FileRange()
 		newRange, err := rf.inode.fs.mf.Allocate(cowRange.Length(), pgalloc.AllocOpts{

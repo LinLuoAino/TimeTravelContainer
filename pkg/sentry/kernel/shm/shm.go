@@ -563,12 +563,22 @@ func (s *Shm) prepareLiveFork() {
 func (s *Shm) copyOnWriteLocked(ctx context.Context, mr memmap.MappableRange) error {
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	for cowSeg := s.cow.LowerBoundSegment(mr.Start); cowSeg.Ok() && cowSeg.Start() < mr.End; {
+		// A segment that ends where mr starts is not part of it.
+		if cowSeg.End() <= mr.Start {
+			cowSeg = cowSeg.NextSegment()
+			continue
+		}
 		cowRange := cowSeg.Range().Intersect(mr)
-		cowSeg = s.cow.Isolate(cowSeg, cowRange)
 		dataSeg := s.data.FindSegment(cowRange.Start)
-		if !dataSeg.Ok() || !dataSeg.Range().IsSupersetOf(cowRange) {
+		if !dataSeg.Ok() {
 			return fmt.Errorf("SysV SHM live-fork CoW range %v has no data segment", cowRange)
 		}
+		// The two sets map the same pages, but need not split them at the
+		// same offsets (see tmpfs's regularFile.copyOnWriteLocked): copy what
+		// this data segment holds; the CoW range's rest is the next
+		// iteration's.
+		cowRange = cowRange.Intersect(dataSeg.Range())
+		cowSeg = s.cow.Isolate(cowSeg, cowRange)
 		dataSeg = s.data.Isolate(dataSeg, cowRange)
 		oldRange := dataSeg.FileRange()
 		newRange, err := s.mf.Allocate(cowRange.Length(), pgalloc.AllocOpts{
@@ -601,7 +611,13 @@ func (s *Shm) copyOnWriteLocked(ctx context.Context, mr memmap.MappableRange) er
 		}
 		dataSeg.SetValue(newRange.Start)
 		s.mf.DecRef(oldRange)
-		cowSeg = s.cow.Remove(cowSeg).NextSegment()
+		// Removing the last CoW segment returns a terminal gap, whose
+		// NextSegment dereferences a nil set node.
+		gap := s.cow.Remove(cowSeg)
+		if !gap.Ok() {
+			break
+		}
+		cowSeg = gap.NextSegment()
 	}
 	return nil
 }

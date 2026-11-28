@@ -158,6 +158,22 @@ type regularFile struct {
 	// publication until close, fsync/sync, live fork, or filesystem teardown.
 	diskMetadataDirty atomicbitops.Uint64
 
+	// diskLayoutChanges counts the changes to what fdatasync(2) must make
+	// durable besides the file's bytes: its size, and the volume object that
+	// holds them, which copy-on-write and materialization replace (see
+	// noteDiskLayoutChange).
+	diskLayoutChanges atomicbitops.Uint64 `state:"nosave"`
+
+	// diskLayoutDurable is 1 more than the diskLayoutChanges that the last
+	// fsync(2), fdatasync(2) or synchronized write of the file made durable
+	// with the volume's metadata, or 0 if none has since the file was made
+	// or loaded. While it is diskLayoutChanges+1, the volume durably holds
+	// the file's size and object, so that fdatasync(2) need only make the
+	// file's bytes durable, as Linux's does when only timestamps changed.
+	//
+	// diskLayoutDurable is protected by inode.mu.
+	diskLayoutDurable uint64 `state:"nosave"`
+
 	// initiallyUnlinked is true if this file was created using NewZeroFile or
 	// NewMemfd => newUnlinkedRegularFileDescription. initiallyUnlinked should
 	// be true when the equivalent shmem file in Linux would use
@@ -465,6 +481,7 @@ func (rf *regularFile) privatizeDiskMapLocked() error {
 		return diskVolumeError("open mmap backing", err)
 	}
 	if cloned {
+		rf.noteDiskLayoutChange()
 		// The I/O cache, which Translate cannot lock, may hold the sealed
 		// object.
 		rf.diskIOStale.Store(true)
@@ -527,6 +544,9 @@ func (rf *regularFile) openDiskIOLocked(writable bool, onCoW func()) (*os.File, 
 	if err != nil {
 		return nil, false, diskVolumeError("open regular-file data", err)
 	}
+	if cloned {
+		rf.noteDiskLayoutChange()
+	}
 	rf.diskIOFile = file
 	rf.setDiskIOObjectLocked(meta.Object)
 	rf.diskIOWritable = writable
@@ -583,6 +603,7 @@ func (rf *regularFile) ensureDiskData() error {
 		rf.inode.fs.diskVolume.Branch, rf.inode.ino, 0, size)); err != nil {
 		return err
 	}
+	rf.noteDiskLayoutChange()
 	rf.diskDataLocal.Store(true)
 	return nil
 }
@@ -599,6 +620,26 @@ func (rf *regularFile) markDiskMetadataDirty() {
 // already held.
 func (rf *regularFile) markDiskMetadataDirtyLocked() {
 	rf.markDiskMetadataDirty()
+}
+
+// noteDiskLayoutChange records a change to the file's size or volume object,
+// which fdatasync(2) must make durable with the volume's metadata. It is
+// called once the volume has the change, or, with inode.mu held, once the
+// file's coalesced metadata does. A synchronization reads the count before it
+// publishes the file's metadata and syncs the volume's, so the changes counted
+// before it are durable after it, and one counted after it makes the next
+// fdatasync sync the volume's metadata again.
+func (rf *regularFile) noteDiskLayoutChange() {
+	rf.diskLayoutChanges.Add(1)
+}
+
+// diskLayoutIsDurableLocked returns whether the volume durably holds the
+// file's size and object, so that fdatasync(2) need only make its bytes
+// durable.
+//
+// Preconditions: rf.inode.mu is locked.
+func (rf *regularFile) diskLayoutIsDurableLocked() bool {
+	return rf.diskLayoutDurable == rf.diskLayoutChanges.Load()+1
 }
 
 // flushDiskMetadataLocked publishes coalesced write metadata.
@@ -848,6 +889,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 			return diskVolumeError("truncate", err)
 		}
 		rf.size.Store(newSize)
+		rf.noteDiskLayoutChange()
 		rf.inode.fs.adjustDiskBytes(oldSize, newSize)
 		if cloned {
 			// The file's translations map the object that it had.
@@ -1236,6 +1278,13 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 		reportDiskVolumeFailure("sync regular-file data", err)
 		return diskVolumeError("sync regular-file data", err)
 	}
+	if opts.DataOnly && f.diskLayoutIsDurableLocked() {
+		// As Linux's fdatasync(2), which skips metadata that reading the
+		// data back does not need, such as timestamps: they stay coalesced
+		// until the file's next fsync, close or flush.
+		return nil
+	}
+	changes := f.diskLayoutChanges.Load()
 	if err := f.flushDiskMetadataLocked(); err != nil {
 		return err
 	}
@@ -1251,6 +1300,7 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 		reportDiskVolumeFailure("sync filesystem metadata", err)
 		return diskVolumeError("sync filesystem metadata", err)
 	}
+	f.diskLayoutDurable = changes + 1
 	return nil
 }
 
@@ -1290,7 +1340,10 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		}
 		f.inode.fs.adjustDiskBytes(oldSize, f.size.Load())
 		f.inode.touchCMtimeLocked()
-		return f.inode.fs.persistDiskMetadata(&f.inode)
+		err = f.inode.fs.persistDiskMetadata(&f.inode)
+		// Allocated blocks are what reads of them need, as a size is.
+		f.noteDiskLayoutChange()
+		return err
 	}
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	pgEnd, ok := hostarch.PageRoundUp(end)
@@ -1607,6 +1660,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		}
 		if end := uint64(offset + done); end > f.size.Load() {
 			f.size.Store(end)
+			f.noteDiskLayoutChange()
 		}
 		f.inode.fs.adjustDiskBytes(oldSize, f.size.Load())
 		f.inode.touchCMtimeLocked()
@@ -1643,6 +1697,11 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			if err != nil {
 				return done, offset + done, err
 			}
+			// O_DSYNC, as fdatasync(2) (see regularFileFD.Sync).
+			if dataOnly && f.diskLayoutIsDurableLocked() {
+				return done, offset + done, nil
+			}
+			changes := f.diskLayoutChanges.Load()
 			if err := f.flushDiskMetadataLocked(); err != nil {
 				return done, offset + done, err
 			}
@@ -1651,6 +1710,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			}); err != nil {
 				return done, offset + done, diskVolumeError("sync filesystem metadata", err)
 			}
+			f.diskLayoutDurable = changes + 1
 		}
 		return done, offset + done, nil
 	}

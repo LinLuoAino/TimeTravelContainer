@@ -696,6 +696,19 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		}
 	}
 
+	if src.NumBytes() == 0 {
+		// src.CopyInTo would not call w at all. As in Write, an empty
+		// message is still one on a packet socket (and nothing on a stream
+		// socket): a zero-length datagram sent with sendmsg or sendto,
+		// credentials and all, was never queued, and its receiver waited
+		// for it forever.
+		n, notify, err := w.Endpoint.SendMsg(t, [][]byte{}, w.Control, w.To)
+		if notify != nil {
+			notify()
+		}
+		return int(n), err
+	}
+
 	n, err := src.CopyInTo(t, &w)
 	if w.Notify != nil {
 		w.Notify()

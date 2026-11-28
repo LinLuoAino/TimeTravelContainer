@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include "test/syscalls/linux/socket_unix_non_stream.h"
 
 #include <poll.h>
@@ -275,6 +280,47 @@ TEST_P(UnixNonStreamSocketPairTest, SendTimeout) {
       break;
     }
   }
+}
+
+// A zero-length message sent with sendmsg or sendto is a message, as with
+// write: the receiver gets it, as 0 bytes, with the credentials it carried.
+// Go's syscall tests send credentials so.
+TEST_P(UnixNonStreamSocketPairTest, ZeroLengthSendmsgIsReceived) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  int one = 1;
+  ASSERT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_PASSCRED, &one,
+                         sizeof(one)),
+              SyscallSucceeds());
+
+  struct msghdr msg = {};
+  ASSERT_THAT(RetryEINTR(sendmsg)(sockets->second_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(RetryEINTR(sendto)(sockets->second_fd(), nullptr, 0, 0, nullptr, 0),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(RetryEINTR(write)(sockets->second_fd(), nullptr, 0),
+              SyscallSucceedsWithValue(0));
+
+  for (int i = 0; i < 3; i++) {
+    SCOPED_TRACE(i);
+    char data[16];
+    struct iovec iov = {data, sizeof(data)};
+    char control[CMSG_SPACE(sizeof(struct ucred))] = {};
+    struct msghdr rmsg = {};
+    rmsg.msg_iov = &iov;
+    rmsg.msg_iovlen = 1;
+    rmsg.msg_control = control;
+    rmsg.msg_controllen = sizeof(control);
+    ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &rmsg, MSG_DONTWAIT),
+                SyscallSucceedsWithValue(0));
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&rmsg);
+    ASSERT_NE(cmsg, nullptr);
+    EXPECT_EQ(cmsg->cmsg_level, SOL_SOCKET);
+    EXPECT_EQ(cmsg->cmsg_type, SCM_CREDENTIALS);
+  }
+  char drain[16];
+  EXPECT_THAT(
+      RetryEINTR(recv)(sockets->first_fd(), drain, sizeof(drain), MSG_DONTWAIT),
+      SyscallFailsWithErrno(EAGAIN));
 }
 
 // All MSG_PEEK/MSG_TRUNC combinations, as exercised by the zero-length

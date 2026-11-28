@@ -12,18 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package overlay
 
 import (
 	"context"
 
+	gcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
+var _ vfs.FilesystemImplReleaseCachesExtension = (*filesystem)(nil)
+
+// ReleaseCachesBeforeSave implements
+// vfs.FilesystemImplReleaseCachesExtension.ReleaseCachesBeforeSave. It
+// destroys the dentries that only the cache keeps (see
+// filesystem.cachedDentries), which a save, or a live fork's clone, would
+// otherwise carry for nothing, before the layers prepare theirs.
+func (fs *filesystem) ReleaseCachesBeforeSave(ctx gcontext.Context) {
+	fs.renameMu.Lock()
+	fs.evictCachedDentriesLocked(ctx)
+	fs.renameMu.Unlock()
+}
+
 func (d *dentry) afterLoad(context.Context) {
+	d.cacheEntry.d = d
 	if d.refs.Load() != -1 {
 		refs.Register(d)
+	}
+	// The filesystem's list of cached dentries is not saved: list again the
+	// dentries that it kept (see dentry.checkDropLocked). Eviction trims the
+	// list at the next release of a dentry.
+	if d.refs.Load() == 0 && !d.vfsd.IsDead() && d.watches.Size() == 0 && d.parent.Load() != nil {
+		d.cached = true
+		d.fs.cachedDentries.PushBack(&d.cacheEntry)
+		d.fs.cachedDentriesLen++
 	}
 }
 

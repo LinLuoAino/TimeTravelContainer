@@ -254,6 +254,18 @@ type FilesystemImplSaveRestoreExtension interface {
 	CompleteRestore(ctx context.Context, opts CompleteRestoreOptions) error
 }
 
+// FilesystemImplReleaseCachesExtension is implemented by a filesystem that
+// keeps, for its own use, references on the dentries of other filesystems,
+// which it can drop: an overlay's cache of dentries holds its layers'.
+type FilesystemImplReleaseCachesExtension interface {
+	// ReleaseCachesBeforeSave drops what the filesystem keeps for its own
+	// use, which a save would otherwise carry. VirtualFilesystem.PrepareSave
+	// calls it on every filesystem before it prepares any: a filesystem's
+	// PrepareSave may record the dentries that it then holds for the save,
+	// and a dentry released after may be evicted with its record left.
+	ReleaseCachesBeforeSave(ctx context.Context)
+}
+
 // PrepareSave prepares all filesystems for serialization.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
 	fss := vfs.GetFilesystems()
@@ -262,6 +274,11 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 			fs.DecRef(ctx)
 		}
 	}()
+	for _, fs := range fss {
+		if ext, ok := fs.impl.(FilesystemImplReleaseCachesExtension); ok {
+			ext.ReleaseCachesBeforeSave(ctx)
+		}
+	}
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {

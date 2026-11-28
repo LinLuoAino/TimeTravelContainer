@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -282,6 +287,42 @@ TEST_P(AllSocketPairTest, RecvmsgMsghdrFlagsCleared) {
 
   // Check that msghdr flags were cleared.
   EXPECT_EQ(msg.msg_flags, 0);
+}
+
+// recvmsg returns MSG_CMSG_CLOEXEC in msg_flags if it was asked for it, as
+// Linux's ____sys_recvmsg does (Go's syscall tests check it), with a control
+// buffer or without.
+TEST_P(AllSocketPairTest, RecvmsgMsghdrFlagsCmsgCloexec) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  for (bool control : {false, true}) {
+    SCOPED_TRACE(control ? "with a control buffer" : "without");
+    char sent_data[10];
+    RandomizeBuffer(sent_data, sizeof(sent_data));
+    ASSERT_THAT(
+        RetryEINTR(send)(sockets->first_fd(), sent_data, sizeof(sent_data), 0),
+        SyscallSucceedsWithValue(sizeof(sent_data)));
+
+    char received_data[sizeof(sent_data)] = {};
+    char control_data[CMSG_SPACE(sizeof(int))] = {};
+    struct iovec iov;
+    iov.iov_base = received_data;
+    iov.iov_len = sizeof(received_data);
+    struct msghdr msg = {};
+    msg.msg_flags = -1;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (control) {
+      msg.msg_control = control_data;
+      msg.msg_controllen = sizeof(control_data);
+    }
+
+    ASSERT_THAT(
+        RetryEINTR(recvmsg)(sockets->second_fd(), &msg, MSG_CMSG_CLOEXEC),
+        SyscallSucceedsWithValue(sizeof(sent_data)));
+    EXPECT_EQ(0, memcmp(received_data, sent_data, sizeof(sent_data)));
+    EXPECT_EQ(msg.msg_flags, MSG_CMSG_CLOEXEC);
+  }
 }
 
 TEST_P(AllSocketPairTest, RecvmsgPeekMsghdrFlagsCleared) {

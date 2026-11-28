@@ -216,18 +216,12 @@ func (fs *filesystem) unregisterLiveForkFile(file *regularFile) {
 	fs.liveForkMu.Lock()
 	delete(fs.liveForkFiles, file)
 	delete(fs.diskForkFiles, file)
-	removeDiskCacheFileLocked(fs.diskMmapObjectFiles, file)
-	removeDiskCacheFileLocked(fs.diskIOObjectFiles, file)
+	// The indexes have the file under the objects it records (see
+	// setDiskMmapObjectLocked). Looking for it under every object cost as
+	// much as the files with a cached descriptor, at each file's release.
+	updateDiskCacheIndexLocked(&fs.diskMmapObjectFiles, file, file.diskObject, "")
+	updateDiskCacheIndexLocked(&fs.diskIOObjectFiles, file, file.diskIOObject, "")
 	fs.liveForkMu.Unlock()
-}
-
-func removeDiskCacheFileLocked(index map[string]map[*regularFile]struct{}, file *regularFile) {
-	for object, files := range index {
-		delete(files, file)
-		if len(files) == 0 {
-			delete(index, object)
-		}
-	}
 }
 
 // afterLoad is invoked by stateify.
@@ -1208,9 +1202,10 @@ func (fd *regularFileFD) Release(ctx context.Context) {
 	if err := f.flushDiskMetadata(); err != nil {
 		ctx.Warningf("flushing TTC volume inode %d on release: %v", fd.inode().ino, err)
 	}
-	// Do not retain one host FD for every inode that has ever been accessed.
-	// Another independently opened description can reopen it lazily.
-	f.invalidateDiskIO()
+	// The host descriptor of the file's data stays for the next open, which
+	// opening it again cost dozens of microseconds: the descriptor budget
+	// closes it when it goes idle as others are needed (see CloseIdleFD), and
+	// the inode's release closes it too.
 }
 
 // OnClose publishes coalesced inode metadata while allowing close(2) to

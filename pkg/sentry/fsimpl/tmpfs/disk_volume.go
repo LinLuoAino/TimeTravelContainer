@@ -152,9 +152,13 @@ func updateDiskCacheIndexLocked(index *map[string]map[*regularFile]struct{}, fil
 func (rf *regularFile) setDiskMmapObjectLocked(object string) {
 	fs := rf.inode.fs
 	if fs != nil && fs.diskVolume != nil {
+		// The field changes with the index, under liveForkMu, so that
+		// unregisterLiveForkFile finds the file where the index has it.
 		fs.liveForkMu.Lock()
 		updateDiskCacheIndexLocked(&fs.diskMmapObjectFiles, rf, rf.diskObject, object)
+		rf.diskObject = object
 		fs.liveForkMu.Unlock()
+		return
 	}
 	rf.diskObject = object
 }
@@ -166,7 +170,9 @@ func (rf *regularFile) setDiskIOObjectLocked(object string) {
 	if fs != nil && fs.diskVolume != nil {
 		fs.liveForkMu.Lock()
 		updateDiskCacheIndexLocked(&fs.diskIOObjectFiles, rf, rf.diskIOObject, object)
+		rf.diskIOObject = object
 		fs.liveForkMu.Unlock()
+		return
 	}
 	rf.diskIOObject = object
 }

@@ -185,11 +185,6 @@ func Setrlimit(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 // Prlimit64 implements linux syscall prlimit64(2).
 func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	tid := kernel.ThreadID(args[0].Int())
-	resource, ok := limits.FromLinuxResource[int(args[1].Int())]
-	if !ok {
-		// Return err; unknown limit.
-		return 0, nil, linuxerr.EINVAL
-	}
 	newRlimAddr := args[2].Pointer()
 	oldRlimAddr := args[3].Pointer()
 
@@ -202,11 +197,13 @@ func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 		newLim = nrl.toLimit()
 	}
 
-	if tid < 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
+	// As Linux's kernel/sys.c:prlimit64, look the task up before the
+	// resource: no task, as for a negative pid, is ESRCH.
 	ot := t
-	if tid > 0 {
+	if tid != 0 {
+		if tid < 0 {
+			return 0, nil, linuxerr.ESRCH
+		}
 		if ot = t.PIDNamespace().TaskWithID(tid); ot == nil {
 			return 0, nil, linuxerr.ESRCH
 		}
@@ -229,6 +226,11 @@ func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 		}
 	}
 
+	resource, ok := limits.FromLinuxResource[int(args[1].Int())]
+	if !ok {
+		// Return err; unknown limit.
+		return 0, nil, linuxerr.EINVAL
+	}
 	oldLim, err := prlimit64(ot, resource, newLim)
 	if err != nil {
 		return 0, nil, err

@@ -226,6 +226,27 @@ TEST(RlimitTest, SetRlimitEveryResource) {
   }
 }
 
+// As Linux, prlimit looks its task up before its resource: a pid that names
+// no task, a negative one included, is ESRCH whatever the resource.
+TEST(RlimitTest, PrlimitNoSuchTask) {
+  constexpr pid_t kImpossiblePID = (1 << 29) + 1;
+  struct rlimit rl = {};
+  for (pid_t pid : {-1, kImpossiblePID}) {
+    EXPECT_THAT(syscall(SYS_prlimit64, pid, RLIMIT_NOFILE, nullptr, &rl),
+                SyscallFailsWithErrno(ESRCH))
+        << "pid " << pid;
+    EXPECT_THAT(syscall(SYS_prlimit64, pid, -1, nullptr, &rl),
+                SyscallFailsWithErrno(ESRCH))
+        << "pid " << pid;
+  }
+  EXPECT_THAT(syscall(SYS_prlimit64, getpid(), -1, nullptr, &rl),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_prlimit64, 0, RLIM_NLIMITS, nullptr, &rl),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_prlimit64, getpid(), RLIMIT_NOFILE, nullptr, &rl),
+              SyscallSucceeds());
+}
+
 TEST(RlimitTest, ParseProcPidLimits) {
   auto proc_self_limits =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/self/limits"));

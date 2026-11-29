@@ -1142,7 +1142,7 @@ func New(args Args) (*Loader, error) {
 		ApplicationCores:     uint(args.NumCPU),
 		Vdso:                 vdso,
 		VdsoParams:           params,
-		RootUTSNamespace:     kernel.NewUTSNamespace(args.Spec.Hostname, args.Spec.Domainname, rootUserNs),
+		RootUTSNamespace:     kernel.NewUTSNamespace(args.Spec.Hostname, specDomainName(args.Spec), rootUserNs),
 		RootIPCNamespace:     kernel.NewIPCNamespace(rootUserNs),
 		RootPIDNamespace:     kernel.NewRootPIDNamespace(rootUserNs),
 		MaxFDLimit:           maxFDLimit,
@@ -3556,4 +3556,14 @@ func signalUnkillablePolicy(p config.SignalUnkillablePolicy) kernel.SignalUnkill
 	default:
 		return kernel.SignalUnkillableNone
 	}
+}
+
+// specDomainName returns the domain name of a container's UTS namespace: the
+// spec's, or Linux's default, "(none)", as a runc container has when its
+// spec names none (it keeps its parent's, which the host's kernel set).
+func specDomainName(spec *specs.Spec) string {
+	if spec.Domainname != "" {
+		return spec.Domainname
+	}
+	return "(none)"
 }

@@ -673,7 +673,7 @@ func (r *restorer) restore(l *Loader) error {
 		if utsns := task.UTSNamespace(); utsns != nil {
 			if _, ok := visitedUTS[utsns]; !ok {
 				visitedUTS[utsns] = struct{}{}
-				utsns.RestoreSpecValues(l.root.spec.Hostname, l.root.spec.Domainname)
+				utsns.RestoreSpecValues(l.root.spec.Hostname, specDomainName(l.root.spec))
 			}
 		}
 	}

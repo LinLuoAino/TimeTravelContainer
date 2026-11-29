@@ -1290,9 +1290,9 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	}
 	// This file's metadata and names, not the repository's every dirty
 	// object: fsync(2) promises this file, and sync(2) is the call that
-	// promises everything.
+	// promises everything. They may be durable already.
 	if err := waitOutHandoff(ctx, func() error {
-		return f.inode.fs.diskVolume.Repository.SyncBranchMetadata(f.inode.fs.diskVolume.Branch)
+		return f.inode.fs.diskVolume.Repository.SyncInodeMetadata(f.inode.fs.diskVolume.Branch, f.inode.ino)
 	}); err != nil {
 		if linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
 			return err
@@ -1899,7 +1899,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 				return done, offset + done, err
 			}
 			if err := waitOutHandoffUninterruptibly(func() error {
-				return f.inode.fs.diskVolume.Repository.SyncBranchMetadata(f.inode.fs.diskVolume.Branch)
+				return f.inode.fs.diskVolume.Repository.SyncInodeMetadata(f.inode.fs.diskVolume.Branch, f.inode.ino)
 			}); err != nil {
 				return done, offset + done, diskVolumeError("sync filesystem metadata", err)
 			}

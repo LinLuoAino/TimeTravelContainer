@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package ttcvolume
+
+import "testing"
+
+// pendingOperations returns how many metadata operations branchID has that
+// are not published yet.
+func pendingOperations(r *Repository, branchID string) int {
+	r.dirtyMu.Lock()
+	defer r.dirtyMu.Unlock()
+	if batch := r.pendingMetadata[branchID]; batch != nil {
+		return batch.len()
+	}
+	return 0
+}
+
+// An fsync of an inode that no metadata operation has changed since the
+// branch's metadata was last made durable syncs nothing; one of an inode that
+// an operation changed, or of the directory holding a changed entry, publishes
+// and syncs the branch's metadata.
+func TestSyncInodeMetadataSkipsDurableInodes(t *testing.T) {
+	manager, err := OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := manager.Create("inode-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	dir, err := repo.CreateDirectory(MainBranch, RootInode, "d", 0755, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := repo.CreateRegular(MainBranch, dir, "a.new", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := repo.CreateRegular(MainBranch, dir, "b.new", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := pendingOperations(repo, MainBranch); n == 0 {
+		t.Fatal("creating files left no metadata to publish")
+	}
+	// Everything is new: an fsync of b publishes all of it.
+	if err := repo.SyncInodeMetadata(MainBranch, b); err != nil {
+		t.Fatalf("SyncInodeMetadata(b): %v", err)
+	}
+	if n := pendingOperations(repo, MainBranch); n != 0 {
+		t.Errorf("an fsync of a new file left %d operations unpublished", n)
+	}
+
+	// dpkg's order: a's fsync, a's rename, then b's fsync, which has
+	// nothing of b's left to make durable.
+	if err := repo.SyncInodeMetadata(MainBranch, a); err != nil {
+		t.Fatalf("SyncInodeMetadata(a): %v", err)
+	}
+	if err := repo.Rename(MainBranch, dir, "a.new", dir, "a", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SyncInodeMetadata(MainBranch, b); err != nil {
+		t.Fatalf("SyncInodeMetadata(b): %v", err)
+	}
+	if n := pendingOperations(repo, MainBranch); n == 0 {
+		t.Error("an fsync of an unchanged file published another's rename")
+	}
+	// The rename changed a's names and its directory's entries.
+	if err := repo.SyncInodeMetadata(MainBranch, dir); err != nil {
+		t.Fatalf("SyncInodeMetadata(dir): %v", err)
+	}
+	if n := pendingOperations(repo, MainBranch); n != 0 {
+		t.Errorf("an fsync of the directory of a rename left %d operations unpublished", n)
+	}
+
+	// A change of b's attributes makes it unsynced.
+	meta, err := repo.Inode(MainBranch, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.Mode = 0600
+	if err := repo.UpdateMetadata(MainBranch, meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SyncInodeMetadata(MainBranch, a); err != nil {
+		t.Fatalf("SyncInodeMetadata(a): %v", err)
+	}
+	if n := pendingOperations(repo, MainBranch); n == 0 {
+		t.Error("an fsync of an unchanged file published another's change")
+	}
+	if err := repo.SyncInodeMetadata(MainBranch, b); err != nil {
+		t.Fatalf("SyncInodeMetadata(b): %v", err)
+	}
+	if n := pendingOperations(repo, MainBranch); n != 0 {
+		t.Errorf("an fsync of a changed file left %d operations unpublished", n)
+	}
+
+	// Past the bound, the branch is unsynced as a whole.
+	meta.Mode = 0640
+	if err := repo.UpdateMetadata(MainBranch, meta); err != nil {
+		t.Fatal(err)
+	}
+	repo.dirtyMu.Lock()
+	ops := make([]metadataOp, 0, maxUnsyncedInodes+1)
+	for i := uint64(0); i <= maxUnsyncedInodes; i++ {
+		ops = append(ops, metadataOp{Kind: metadataDeleteInode, Number: 1<<40 + i})
+	}
+	repo.noteUnsyncedLocked(MainBranch, ops)
+	_, all := repo.allUnsynced[MainBranch]
+	tracked := len(repo.unsyncedInodes[MainBranch])
+	repo.dirtyMu.Unlock()
+	if !all || tracked != 0 {
+		t.Fatalf("past the bound: unsynced as a whole %t, %d inodes tracked", all, tracked)
+	}
+	if err := repo.SyncInodeMetadata(MainBranch, a); err != nil {
+		t.Fatalf("SyncInodeMetadata(a): %v", err)
+	}
+	if n := pendingOperations(repo, MainBranch); n != 0 {
+		t.Errorf("an fsync of a branch unsynced as a whole left %d operations unpublished", n)
+	}
+	repo.dirtyMu.Lock()
+	_, all = repo.allUnsynced[MainBranch]
+	repo.dirtyMu.Unlock()
+	if all {
+		t.Error("a sync left the branch unsynced as a whole")
+	}
+
+	// The branch reads back what the fsyncs published.
+	got, err := repo.Inode(MainBranch, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode&0777 != 0640 {
+		t.Errorf("b's mode is %#o, want 0640", got.Mode&0777)
+	}
+}

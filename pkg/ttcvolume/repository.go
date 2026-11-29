@@ -338,6 +338,15 @@ type Repository struct {
 	// synchronously, while at most metadataBatchOperations operations remain to
 	// be path-copied into the immutable graph at a fork or durability fence.
 	pendingMetadata map[string]*metadataBatch
+	// unsyncedInodes names, for each branch, the inodes that metadata
+	// operations have changed since the branch's metadata was last made
+	// durable: the inodes they record, the inodes their entries name, and
+	// the directories that hold those entries. An fsync(2) of any other
+	// inode finds its metadata, and the names that reach it, durable already
+	// (see SyncInodeMetadata). A branch with more than maxUnsyncedInodes of
+	// them keeps none, and is unsynced as a whole (allUnsynced).
+	unsyncedInodes map[string]map[uint64]struct{}
+	allUnsynced    map[string]struct{}
 	// File IDs are reserved in bounded groups and complete installed bulk
 	// objects are published to the graph together at the next metadata-batch
 	// fence. This removes two graph journal transactions from every create(2).
@@ -3793,6 +3802,9 @@ func (r *Repository) syncBranchMetadataLocked(branchID string) error {
 	for _, name := range synced.directories {
 		delete(r.dirtyDirs, name)
 	}
+	// The repository lock excludes metadata operations: the batch just
+	// published holds every one the branch has, now durable.
+	r.markSyncedLocked(branchID)
 	r.dirtyMu.Unlock()
 	// The same compaction boundary as a full fence. A database that fsyncs
 	// one inode thousands of times appends a record each time, and now does
@@ -3960,6 +3972,9 @@ func (r *Repository) syncMetadataLocked() error {
 			delete(r.dirtyData, name)
 		}
 	}
+	if syncing {
+		r.markSyncedLocked("")
+	}
 	r.dirtyMu.Unlock()
 	if err := r.removePendingReclaimsLocked(); err != nil {
 		return err
@@ -4115,6 +4130,7 @@ func (r *Repository) reclaimFenceLocked() error {
 	for _, name := range synced.directories {
 		delete(r.dirtyDirs, name)
 	}
+	r.markSyncedLocked("")
 	r.dirtyMu.Unlock()
 	if err := r.removePendingReclaimsLocked(); err != nil {
 		return err

@@ -359,6 +359,7 @@ func (r *Repository) commitMetadata(branch *Branch, state *branchMetadata, ops [
 		r.pendingMetadata[branch.ID] = batch
 	}
 	batch.add(graphOps)
+	r.noteUnsyncedLocked(branch.ID, ops)
 	for pin := range releasePins {
 		batch.releasePins[pin] = struct{}{}
 	}

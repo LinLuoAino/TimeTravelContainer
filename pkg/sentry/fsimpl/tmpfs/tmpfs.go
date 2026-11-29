@@ -1663,9 +1663,10 @@ func (fd *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error
 			return diskVolumeError("sync inode data", fs.diskVolume.Repository.SyncData(fs.diskVolume.Branch, fd.inode().ino, opts.DataOnly))
 		}
 		// A directory's fsync promises its entries, which are this branch's
-		// published namespace; no file's data rides along.
+		// published namespace; no file's data rides along. They may be
+		// durable already.
 		return diskVolumeError("sync inode metadata", waitOutHandoff(ctx, func() error {
-			return fs.diskVolume.Repository.SyncBranchMetadata(fs.diskVolume.Branch)
+			return fs.diskVolume.Repository.SyncInodeMetadata(fs.diskVolume.Branch, fd.inode().ino)
 		}))
 	}
 	return nil

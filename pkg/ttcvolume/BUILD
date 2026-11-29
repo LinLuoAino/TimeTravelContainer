@@ -13,6 +13,7 @@ go_library(
     srcs = [
         "gc.go",
         "host_ops_darwin.go",
+        "inode_sync.go",
         "host_ops_linux.go",
         "metadata.go",
         "remote.go",
@@ -34,6 +35,7 @@ go_test(
     size = "medium",
     srcs = [
         "adopt_test.go",
+        "inode_sync_test.go",
         "metadata_delete_test.go",
         "punch_hole_test.go",
         "remote_test.go",

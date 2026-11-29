@@ -209,26 +209,44 @@ func (d *DehydrationCapture) Close() error {
 
 var dehydrationMetadataMagic = [8]byte{'T', 'T', 'C', 'D', 'H', 'Y', '0', '2'}
 
+// writeDehydrationMetadata replaces the record in file with image's.
+//
+// A rewrite must not destroy the record it replaces when the disk is full.
+// Truncated first, one that met ENOSPC left a short record that could not be
+// read back, so neither the capture nor the rollback of its failed export
+// could be rehydrated, and the branch's processes were lost. So the space a
+// longer record needs is taken first, past the end of the old one, and the old
+// one is overwritten only once all of that space is the file's.
 func writeDehydrationMetadata(file *os.File, image DurableDehydrationMetadata) error {
 	metadata, err := json.Marshal(image)
 	if err != nil {
 		return err
 	}
-	if err := file.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	var header [48]byte
-	copy(header[:8], dehydrationMetadataMagic[:])
-	binary.LittleEndian.PutUint64(header[8:16], uint64(len(metadata)))
+	record := make([]byte, 48+len(metadata))
+	copy(record[:8], dehydrationMetadataMagic[:])
+	binary.LittleEndian.PutUint64(record[8:16], uint64(len(metadata)))
 	hash := sha256.Sum256(metadata)
-	copy(header[16:], hash[:])
-	if _, err := file.Write(header[:]); err != nil {
+	copy(record[16:48], hash[:])
+	copy(record[48:], metadata)
+	info, err := file.Stat()
+	if err != nil {
 		return err
 	}
-	if _, err := file.Write(metadata); err != nil {
+	old, length := info.Size(), int64(len(record))
+	if length > old {
+		zeros := make([]byte, min(length-old, 1<<20))
+		for offset := old; offset < length; {
+			n, err := file.WriteAt(zeros[:min(int64(len(zeros)), length-offset)], offset)
+			if err != nil {
+				return errors.Join(err, file.Truncate(old))
+			}
+			offset += int64(n)
+		}
+	}
+	if _, err := file.WriteAt(record, 0); err != nil {
+		return err
+	}
+	if err := file.Truncate(length); err != nil {
 		return err
 	}
 	return file.Sync()
@@ -617,8 +635,10 @@ func LoadDehydration(ctx context.Context, p platform.Platform, image *Dehydratio
 		vfs.CtxLiveForkChildBranchID:       opts.BranchID,
 		devutil.CtxDevGoferClientProvider:  child,
 	})
+	// The capture's own copy is what its durable record was written from:
+	// the record is read only when the capture has none.
 	metadata := image.KernelMetadata
-	if image.metadataFile != nil {
+	if len(metadata) == 0 && image.metadataFile != nil {
 		durable, err := ReadDurableDehydrationMetadata(image.metadataFile)
 		if err != nil {
 			return nil, fmt.Errorf("reading dehydrated Kernel metadata: %w", err)

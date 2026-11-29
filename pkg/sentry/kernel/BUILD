@@ -462,6 +462,7 @@ go_test(
     size = "small",
     srcs = [
         "cpu_topology_test.go",
+        "dehydrate_metadata_test.go",
         "distributed_fork_test.go",
         "fd_table_test.go",
         "kcov_test.go",

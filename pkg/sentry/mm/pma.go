@@ -615,6 +615,15 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					if boundary, ok := copyAR.Start.HugeRoundDown().AddLength(hostarch.HugePageSize); ok && boundary < limit && mm.mf.HugepagesEnabled() {
 						limit = boundary
 					}
+					if mm.homeOwner != 0 {
+						// A home holds one block of addresses; a later
+						// iteration of this loop copies the rest. Without
+						// huge pages nothing else kept a copy in one, and a
+						// copy across blocks panicked the Sentry.
+						if end := homeBlockEnd(copyAR.Start); end < limit {
+							limit = end
+						}
+					}
 					copyAR.End = min(copyAR.End, limit)
 					for next := pseg.NextSegment(); !buffered && next.Ok() && next.Start() == copyAR.End && copyAR.End < limit; next = next.NextSegment() {
 						if !mm.isPMACopyOnWriteLocked(vseg, next) || next.ensureInternalMappingsLocked() != nil {

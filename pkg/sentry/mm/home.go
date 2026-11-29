@@ -35,9 +35,13 @@ func (mm *MemoryManager) initHomes() {
 //
 // Preconditions:
 //   - mm.activeMu must be locked for writing.
-//   - ar is page-aligned and lies in one block of homeBlockSize.
+//   - ar is page-aligned. Only a range in one block of homeBlockSize is
+//     placed in a home.
 func (mm *MemoryManager) allocatePrivateLocked(ar hostarch.AddrRange, opts pgalloc.AllocOpts) (memmap.FileRange, error) {
-	if mm.homeOwner != 0 {
+	// A range across blocks has no home that holds it all: place it as if
+	// mm had none, rather than fail the precondition of
+	// pgalloc.MemoryFile.AllocateAt, which panics.
+	if mm.homeOwner != 0 && homeBlockEnd(ar.Start) >= ar.End {
 		block := uint64(ar.Start) / homeBlockSize
 		off := uint64(ar.Start) % homeBlockSize
 		slots := func(home memmap.FileRange) memmap.FileRange {

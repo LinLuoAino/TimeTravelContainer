@@ -327,3 +327,61 @@ func TestHomesParentTakesOverPagesItAloneHolds(t *testing.T) {
 		t.Fatal("a shared page was written in place")
 	}
 }
+
+// A copy on write that spans pmas copies them into one allocation, which
+// stays in one block of addresses: a home holds one. Without huge pages
+// nothing kept it in one, and a child's write across a block boundary of
+// memory it shared with its parent panicked the Sentry ("invalid home
+// allocation").
+func TestHomesForkCopyAcrossBlocks(t *testing.T) {
+	ctx, parent := homeTestMemoryManager(t, false)
+	defer parent.DecUsers(ctx)
+	const half = 16 * hostarch.PageSize
+	boundary := hostarch.Addr(0x7f0040000000)
+	addr, err := parent.MMap(ctx, memmap.MMapOpts{
+		Length:   2 * half,
+		Addr:     boundary - half,
+		Fixed:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	ones := make([]byte, 2*half)
+	for i := range ones {
+		ones[i] = 1
+	}
+	if _, err := parent.CopyOut(ctx, addr, ones, usermem.IOOpts{}); err != nil {
+		t.Fatalf("parent write: %v", err)
+	}
+
+	child, err := cloneMemoryManagerMetadata(ctx, parent)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	twos := make([]byte, 2*half)
+	for i := range twos {
+		twos[i] = 2
+	}
+	if _, err := child.CopyOut(ctx, addr, twos, usermem.IOOpts{}); err != nil {
+		t.Fatalf("child write across the block boundary: %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		mm   *MemoryManager
+		want byte
+	}{{"parent", parent, 1}, {"child", child, 2}} {
+		got := make([]byte, 2*half)
+		if _, err := c.mm.CopyIn(ctx, addr, got, usermem.IOOpts{}); err != nil {
+			t.Fatalf("%s read: %v", c.name, err)
+		}
+		for i, b := range got {
+			if b != c.want {
+				t.Fatalf("%s byte %#x is %d, want %d", c.name, i, b, c.want)
+			}
+		}
+	}
+}

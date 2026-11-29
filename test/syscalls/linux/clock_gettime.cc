@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <pthread.h>
 #include <sys/time.h>
 #include <time.h>
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <list>
 #include <memory>
@@ -145,14 +151,20 @@ INSTANTIATE_TEST_SUITE_P(ClockGettime, MonotonicClockTest,
                                            CLOCK_MONOTONIC_RAW, CLOCK_BOOTTIME),
                          PrintClockId);
 
-TEST(ClockGettime, UnimplementedReturnsEINVAL) {
-  SKIP_IF(!IsRunningOnGvisor());
-
+// The alarm clocks read as CLOCK_REALTIME and CLOCK_BOOTTIME. Linux has them
+// only with an RTC that can wake the system, and fails with EINVAL without
+// one; TTC has them always (Android's AlarmManagerService needs them).
+TEST(ClockGettime, AlarmClocks) {
   struct timespec tp;
-  EXPECT_THAT(clock_gettime(CLOCK_REALTIME_ALARM, &tp),
-              SyscallFailsWithErrno(EINVAL));
-  EXPECT_THAT(clock_gettime(CLOCK_BOOTTIME_ALARM, &tp),
-              SyscallFailsWithErrno(EINVAL));
+  int ret = clock_gettime(CLOCK_REALTIME_ALARM, &tp);
+  if (ret != 0 && errno == EINVAL && !IsRunningOnGvisor()) {
+    GTEST_SKIP() << "no alarm timer on this system";
+  }
+  ASSERT_THAT(ret, SyscallSucceeds());
+  struct timespec realtime;
+  ASSERT_THAT(clock_gettime(CLOCK_REALTIME, &realtime), SyscallSucceeds());
+  EXPECT_LE(std::abs(realtime.tv_sec - tp.tv_sec), 1);
+  EXPECT_THAT(clock_gettime(CLOCK_BOOTTIME_ALARM, &tp), SyscallSucceeds());
 }
 
 TEST(ClockGettime, InvalidClockIDReturnsEINVAL) {

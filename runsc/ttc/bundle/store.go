@@ -4848,6 +4848,27 @@ func (s Store) UpdateBranchState(name, branchID, state string) error {
 	})
 }
 
+// RevertBranchState sets branchID's state back to to if it still is from, as
+// when a transition to from failed, and otherwise leaves it: another command
+// may have moved the branch on since. A branch no longer recorded is left so.
+func (s Store) RevertBranchState(name, branchID, from, to string) error {
+	return s.mutateContainer(name, func(info *ContainerInfo) (bool, error) {
+		for i := range info.Branches {
+			branch := &info.Branches[i]
+			if branch.ID != branchID {
+				continue
+			}
+			if branch.State != from {
+				return false, nil
+			}
+			updateBranchLifecycle(branch, to, nil, time.Now().UTC())
+			recomputeContainerState(info)
+			return true, nil
+		}
+		return false, nil
+	})
+}
+
 // MarkBranchDehydratedResident records that branchID is dehydrated and that
 // its capture exists only in its family's Sentry. See StorageResident.
 func (s Store) MarkBranchDehydratedResident(name, branchID string) error {

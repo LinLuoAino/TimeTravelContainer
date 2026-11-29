@@ -2688,6 +2688,58 @@ func TestRemoveFinalCanonicalBranchLeavesReloadableCatalogIdentity(t *testing.T)
 	}
 }
 
+// RevertBranchState undoes a transition only while the branch is still in it,
+// so a retry that comes late never undoes what another command did since.
+func TestStoreRevertBranchStateOnlyFromTheFailedTransition(t *testing.T) {
+	root := t.TempDir()
+	store := Store{Root: root}
+	containerDir := filepath.Join(root, "containers", "demo")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte(`{"process":{"args":["sh"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	info := ContainerInfo{
+		ID: "demo", Name: "demo", BundleDir: bundleDir, State: "running", CreatedAt: now,
+		Branches: []BranchInfo{{ID: "main", State: "running", CreatedAt: now}},
+	}
+	if err := writeCurrentContainerFixture(filepath.Join(containerDir, "container.json"), &info); err != nil {
+		t.Fatal(err)
+	}
+	state := func() string {
+		t.Helper()
+		got, err := store.LoadContainer("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Branches[0].State
+	}
+	if err := store.UpdateBranchState("demo", "main", "dehydrating"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevertBranchState("demo", "main", "dehydrating", "running"); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); got != "running" {
+		t.Fatalf("after reverting a failed dehydration, main is %q, want running", got)
+	}
+	if err := store.UpdateBranchState("demo", "main", "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevertBranchState("demo", "main", "dehydrating", "running"); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); got != "stopped" {
+		t.Fatalf("a late revert changed a stopped branch to %q", got)
+	}
+	if err := store.RevertBranchState("demo", "gone", "dehydrating", "running"); err != nil {
+		t.Fatalf("reverting a branch no longer recorded: %v", err)
+	}
+}
+
 func TestStoreBranchLifecycleDoesNotDependOnMain(t *testing.T) {
 	root := t.TempDir()
 	store := Store{Root: root}

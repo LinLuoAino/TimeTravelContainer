@@ -40,6 +40,7 @@ import (
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -17322,6 +17323,23 @@ func (b *runtimeBackend) discardFailedGraphSnapshot(origin ttcsnapshot.SnapshotI
 	return nil
 }
 
+// revertBranchStateUntilRecorded sets the recorded state of a branch whose
+// transition to from failed back to to, retrying for up to an hour while the
+// record cannot be written, as on a full disk. It stops once the record no
+// longer says from: another command moved the branch on, or it is gone.
+func revertBranchStateUntilRecorded(store ttcbundle.Store, container, branch, from, to string) {
+	delay := time.Second
+	for deadline := time.Now().Add(time.Hour); time.Now().Before(deadline); {
+		time.Sleep(delay)
+		err := store.RevertBranchState(container, branch, from, to)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		delay = min(2*delay, 30*time.Second)
+	}
+	log.Warningf("Branch %s@%s is still recorded %q after a failed transition", container, branch, from)
+}
+
 func (b *runtimeBackend) dehydrate(target selector) error {
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
@@ -17353,7 +17371,13 @@ func (b *runtimeBackend) dehydrate(target selector) error {
 			return
 		}
 		if transitionPublished {
-			_ = b.containerStore().UpdateBranchState(info.ID, target.branch, originalState)
+			if err := b.containerStore().UpdateBranchState(info.ID, target.branch, originalState); err != nil {
+				// A full disk that failed the dehydration can fail this
+				// write too, and the record then kept the branch
+				// "dehydrating": every later command refused it while it
+				// ran on. Retry until the disk takes it.
+				go revertBranchStateUntilRecorded(b.containerStore(), info.ID, target.branch, "dehydrating", originalState)
+			}
 		}
 		if captured {
 			// Dehydration has already replaced the live Kernel. If making it
@@ -17965,6 +17989,12 @@ func (b *runtimeBackend) persistDehydration(target selector, info ttcbundle.Cont
 		_ = writer.Close()
 		outcome = <-imported
 		if exportErr != nil {
+			// The Sentry's export meets a closed stream when the import into
+			// the graph failed first, as on a full disk: that failure is the
+			// cause, and "write urpc: broken pipe" only its echo.
+			if outcome.err != nil {
+				return fmt.Errorf("importing graph-native dehydration memory: %w (the Sentry's export then failed: %v)", outcome.err, exportErr)
+			}
 			return fmt.Errorf("streaming graph-native dehydration memory: %w", exportErr)
 		}
 		if outcome.err != nil {

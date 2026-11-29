@@ -22,6 +22,7 @@
 #include <linux/falloc.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -32,6 +33,7 @@
 #include <unistd.h>
 
 #include <ctime>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -131,12 +133,6 @@ TEST_F(AllocateTest, FallocateTimestamps) {
 }
 
 TEST_F(AllocateTest, FallocateKeepSize) {
-  if (IsRunningOnGvisor()) {
-    EXPECT_THAT(fallocate(test_file_fd_.get(), FALLOC_FL_KEEP_SIZE, 0, 10),
-                SyscallFailsWithErrno(EOPNOTSUPP));
-    return;
-  }
-
   struct stat before;
   ASSERT_THAT(fstat(test_file_fd_.get(), &before), SyscallSucceeds());
   EXPECT_EQ(before.st_size, 0);
@@ -162,6 +158,119 @@ TEST_F(AllocateTest, FallocateKeepSize) {
   // FALLOC_FL_KEEP_SIZE.
   EXPECT_TRUE(ts_gt(after.st_ctim, before.st_ctim));
   EXPECT_TRUE(ts_gt(after.st_mtim, before.st_mtim));
+}
+
+// A hole reads as zeroes and keeps the file's size.
+TEST_F(AllocateTest, FallocatePunchHole) {
+  constexpr int kSize = 4 * 4096;
+  constexpr int kOffset = 100;
+  constexpr int kLength = 2 * 4096 + 50;
+  const std::string data(kSize, '\xff');
+  ASSERT_THAT(pwrite(test_file_fd_.get(), data.data(), kSize, 0),
+              SyscallSucceedsWithValue(kSize));
+  int ret = fallocate(test_file_fd_.get(),
+                      FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, kOffset,
+                      kLength);
+  if (ret != 0 && errno == EOPNOTSUPP) {
+    GTEST_SKIP()
+        << "FALLOC_FL_PUNCH_HOLE not supported by underlying filesystem";
+  }
+  ASSERT_THAT(ret, SyscallSucceeds());
+
+  struct stat st;
+  ASSERT_THAT(fstat(test_file_fd_.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, kSize);
+  std::string got(kSize, 'x');
+  ASSERT_THAT(pread(test_file_fd_.get(), got.data(), kSize, 0),
+              SyscallSucceedsWithValue(kSize));
+  for (int i = 0; i < kSize; i++) {
+    const char want = (i >= kOffset && i < kOffset + kLength) ? 0 : '\xff';
+    ASSERT_EQ(got[i], want) << "at offset " << i;
+  }
+
+  // A hole past the end of the file changes nothing.
+  ASSERT_THAT(fallocate(test_file_fd_.get(),
+                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, kSize,
+                        4096),
+              SyscallSucceeds());
+  ASSERT_THAT(fstat(test_file_fd_.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, kSize);
+}
+
+// Shared mappings see a hole; a MAP_PRIVATE mapping keeps the copies it made
+// of the file's pages, and sees the hole in the others.
+TEST_F(AllocateTest, FallocatePunchHoleMappings) {
+  constexpr size_t kPage = 4096;
+  constexpr size_t kSize = 3 * kPage;
+  const std::string data(kSize, '\xff');
+  ASSERT_THAT(pwrite(test_file_fd_.get(), data.data(), kSize, 0),
+              SyscallSucceedsWithValue(kSize));
+  char* const shared = static_cast<char*>(mmap(nullptr, kSize,
+                                               PROT_READ | PROT_WRITE,
+                                               MAP_SHARED, test_file_fd_.get(),
+                                               0));
+  ASSERT_NE(shared, MAP_FAILED);
+  auto unmap_shared = Cleanup([&] { munmap(shared, kSize); });
+  char* const priv = static_cast<char*>(mmap(nullptr, kSize,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE, test_file_fd_.get(),
+                                             0));
+  ASSERT_NE(priv, MAP_FAILED);
+  auto unmap_priv = Cleanup([&] { munmap(priv, kSize); });
+  // The private mapping copies page 1 and maps page 2 of the file.
+  priv[kPage] = 1;
+  const char mapped = *static_cast<volatile char*>(&priv[2 * kPage]);
+  EXPECT_EQ(mapped, '\xff');
+
+  int ret = fallocate(test_file_fd_.get(),
+                      FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, kSize);
+  if (ret != 0 && errno == EOPNOTSUPP) {
+    GTEST_SKIP()
+        << "FALLOC_FL_PUNCH_HOLE not supported by underlying filesystem";
+  }
+  ASSERT_THAT(ret, SyscallSucceeds());
+  for (size_t i = 0; i < kSize; i++) {
+    ASSERT_EQ(shared[i], 0) << "shared mapping at offset " << i;
+    char want = 0;
+    if (i == kPage) {
+      want = 1;
+    } else if (i > kPage && i < 2 * kPage) {
+      want = '\xff';
+    }
+    ASSERT_EQ(priv[i], want) << "private mapping at offset " << i;
+  }
+}
+
+// As Linux's fs/open.c:vfs_fallocate(): a hole keeps the file's size, and a
+// mode names one operation.
+TEST_F(AllocateTest, FallocateInvalidModes) {
+  EXPECT_THAT(fallocate(test_file_fd_.get(), FALLOC_FL_PUNCH_HOLE, 0, 10),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(fallocate(test_file_fd_.get(), FALLOC_FL_NO_HIDE_STALE, 0, 10),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(fallocate(test_file_fd_.get(),
+                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE |
+                            FALLOC_FL_KEEP_SIZE,
+                        0, 10),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+}
+
+// A write-sealed memfd takes no hole; a grow-sealed one no allocation past
+// its end, even one that keeps its size.
+TEST(FallocateSealTest, Seals) {
+  const int fd = memfd_create("fallocate_seals", MFD_ALLOW_SEALING);
+  ASSERT_THAT(fd, SyscallSucceeds());
+  FileDescriptor memfd(fd);
+  ASSERT_THAT(ftruncate(memfd.get(), 4096), SyscallSucceeds());
+  ASSERT_THAT(fcntl(memfd.get(), F_ADD_SEALS, F_SEAL_GROW), SyscallSucceeds());
+  EXPECT_THAT(fallocate(memfd.get(), FALLOC_FL_KEEP_SIZE, 0, 8192),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fallocate(memfd.get(), FALLOC_FL_KEEP_SIZE, 0, 4096),
+              SyscallSucceeds());
+  ASSERT_THAT(fcntl(memfd.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallSucceeds());
+  EXPECT_THAT(fallocate(memfd.get(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        0, 4096),
+              SyscallFailsWithErrno(EPERM));
 }
 
 TEST_F(AllocateTest, FallocateInvalid) {

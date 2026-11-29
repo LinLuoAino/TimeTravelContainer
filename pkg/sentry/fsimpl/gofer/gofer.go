@@ -1545,7 +1545,12 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 
 // doAllocate performs an allocate operation on d. Note that d.inode.metadataMu will
 // be held when allocate is called.
-func (d *dentry) doAllocate(ctx context.Context, offset, length uint64, allocate func() error) error {
+func (d *dentry) doAllocate(ctx context.Context, mode, offset, length uint64, allocate func() error) error {
+	// The file's size and cached pages follow only an allocation that grows
+	// it: keeping its size or zeroing a range would leave them stale.
+	if mode != 0 {
+		return linuxerr.EOPNOTSUPP
+	}
 	d.inode.metadataMu.Lock()
 	defer d.inode.metadataMu.Unlock()
 

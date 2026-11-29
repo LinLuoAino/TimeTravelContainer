@@ -35,6 +35,7 @@ go_test(
     srcs = [
         "adopt_test.go",
         "metadata_delete_test.go",
+        "punch_hole_test.go",
         "remote_test.go",
         "repository_test.go",
         "sync_test.go",

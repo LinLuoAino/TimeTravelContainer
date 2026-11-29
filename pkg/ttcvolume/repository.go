@@ -4179,15 +4179,15 @@ func (r *Repository) TruncateWithCoW(branchID string, ino uint64, size int64, on
 	return cloned, err
 }
 
-// Allocate reserves host filesystem space for a regular file. The only mode
-// currently exposed by gVisor's fallocate syscall is mode 0, which also grows
-// the logical file to offset+length.
+// Allocate reserves host filesystem space for a regular file and grows the
+// logical file to offset+length, as fallocate(2) with mode 0 does.
 func (r *Repository) Allocate(branchID string, ino uint64, offset, length int64) (bool, error) {
-	return r.AllocateWithCoW(branchID, ino, offset, length, nil)
+	return r.AllocateWithCoW(branchID, ino, offset, length, false /* keepSize */, nil)
 }
 
-// AllocateWithCoW is Allocate with notification of an object CoW.
-func (r *Repository) AllocateWithCoW(branchID string, ino uint64, offset, length int64, onCoW CoWCallback) (bool, error) {
+// AllocateWithCoW is Allocate with notification of an object CoW. With
+// keepSize, the file's size stays, as with fallocate(FALLOC_FL_KEEP_SIZE).
+func (r *Repository) AllocateWithCoW(branchID string, ino uint64, offset, length int64, keepSize bool, onCoW CoWCallback) (bool, error) {
 	if offset < 0 || length <= 0 || offset > int64(^uint64(0)>>1)-length {
 		return false, syscall.EINVAL
 	}
@@ -4216,7 +4216,11 @@ func (r *Repository) AllocateWithCoW(branchID string, ino uint64, offset, length
 		if err != nil {
 			return err
 		}
-		err = allocateFile(file, offset, length)
+		if keepSize {
+			err = reserveFile(file, offset, length)
+		} else {
+			err = allocateFile(file, offset, length)
+		}
 		closeErr := file.Close()
 		if err != nil {
 			return err
@@ -4228,13 +4232,88 @@ func (r *Repository) AllocateWithCoW(branchID string, ino uint64, offset, length
 			return err
 		}
 		end := offset + length
-		if end <= inode.Size {
+		if keepSize || end <= inode.Size {
 			return nil
 		}
 		inode.Size = end
 		return r.commitMetadata(&branch, state, []metadataOp{{Kind: metadataSetInode, Inode: &inode}})
 	})
 	return cloned, err
+}
+
+// PunchHoleWithCoW gives up the data of [offset, offset+length) of a regular
+// file, which then reads as zeroes, as fallocate(FALLOC_FL_PUNCH_HOLE |
+// FALLOC_FL_KEEP_SIZE) does: the host frees the blocks it can, and the rest
+// are written with zeroes. The file's size stays. It applies the same
+// first-writer CoW rule as WriteAt and notifies onCoW of an object CoW.
+func (r *Repository) PunchHoleWithCoW(branchID string, ino uint64, offset, length int64, onCoW CoWCallback) (bool, error) {
+	if offset < 0 || length <= 0 || offset > int64(^uint64(0)>>1)-length {
+		return false, syscall.EINVAL
+	}
+	var cloned bool
+	err := r.withLock(func() error {
+		branch, err := r.readBranch(branchID)
+		if err != nil {
+			return err
+		}
+		state, err := r.metadataForBranch(branch)
+		if err != nil {
+			return err
+		}
+		inode, err := r.metadataInode(state, ino)
+		if err != nil {
+			return err
+		}
+		cloned, err = r.ensurePrivate(&branch, state, &inode)
+		if err != nil {
+			return err
+		}
+		if cloned && onCoW != nil {
+			onCoW()
+		}
+		file, err := r.openObject(inode.Object, os.O_RDWR)
+		if err != nil {
+			return err
+		}
+		err = punchFile(file, offset, length)
+		if errors.Is(err, syscall.EOPNOTSUPP) {
+			err = zeroFileRange(file, offset, length)
+		}
+		closeErr := file.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return r.MarkDataDirty(inode.Object)
+	})
+	return cloned, err
+}
+
+// zeroFileRange writes zeroes over [offset, offset+length) of file, up to its
+// end, for a host filesystem that cannot punch holes.
+func zeroFileRange(file *os.File, offset, length int64) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	end := offset + length
+	if end > info.Size() {
+		end = info.Size()
+	}
+	if offset >= end {
+		return nil
+	}
+	zeroes := make([]byte, min(end-offset, 64<<10))
+	for offset < end {
+		n, err := file.WriteAt(zeroes[:min(end-offset, int64(len(zeroes)))], offset)
+		offset += int64(n)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListDirectory returns entries in deterministic name order.

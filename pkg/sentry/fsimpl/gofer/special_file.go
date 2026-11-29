@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package gofer
 
 import (
@@ -202,7 +205,7 @@ func (fd *specialFileFD) Epollable() bool {
 func (fd *specialFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
 	if fd.isRegularFile {
 		d := fd.dentry()
-		return d.doAllocate(ctx, offset, length, func() error {
+		return d.doAllocate(ctx, mode, offset, length, func() error {
 			return fd.handle.allocate(ctx, mode, offset, length)
 		})
 	}

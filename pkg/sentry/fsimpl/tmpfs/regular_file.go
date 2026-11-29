@@ -1304,8 +1304,15 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	return nil
 }
 
-// Allocate implements vfs.FileDescriptionImpl.Allocate.
+// Allocate implements vfs.FileDescriptionImpl.Allocate. As Linux's
+// mm/shmem.c:shmem_fallocate(), it allocates the range, growing the file to
+// its end unless mode has FALLOC_FL_KEEP_SIZE, or with FALLOC_FL_PUNCH_HOLE
+// gives up the range's data (see punchHoleLocked).
 func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
+	if mode&^uint64(linux.FALLOC_FL_KEEP_SIZE|linux.FALLOC_FL_PUNCH_HOLE) != 0 || mode == linux.FALLOC_FL_PUNCH_HOLE {
+		return linuxerr.EOPNOTSUPP
+	}
+	keepSize := mode&linux.FALLOC_FL_KEEP_SIZE != 0
 	f := fd.inode().impl.(*regularFile)
 
 	// To be consistent with Linux, inode.mu must be locked throughout.
@@ -1315,6 +1322,15 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 	if end < offset {
 		return linuxerr.EFBIG
 	}
+	if mode&linux.FALLOC_FL_PUNCH_HOLE != 0 {
+		return f.punchHoleLocked(ctx, offset, end)
+	}
+	f.dataMu.RLock()
+	growSealed := f.seals&linux.F_SEAL_GROW != 0 && end > f.size.Load()
+	f.dataMu.RUnlock()
+	if growSealed {
+		return linuxerr.EPERM
+	}
 	if f.inode.fs.diskVolume != nil {
 		if err := f.ensureDiskData(); err != nil {
 			return err
@@ -1323,7 +1339,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		f.mapsMu.Lock()
 		f.diskIOMu.Lock()
 		cloned, err := f.inode.fs.diskVolume.Repository.AllocateWithCoW(
-			f.inode.fs.diskVolume.Branch, f.inode.ino, int64(offset), int64(length), func() {
+			f.inode.fs.diskVolume.Branch, f.inode.ino, int64(offset), int64(length), keepSize, func() {
 				f.invalidateDiskIOLocked()
 			})
 		f.diskIOMu.Unlock()
@@ -1335,7 +1351,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		if err != nil {
 			return diskVolumeError("allocate file range", err)
 		}
-		if end > f.size.Load() {
+		if !keepSize && end > f.size.Load() {
 			f.size.Store(end)
 		}
 		f.inode.fs.adjustDiskBytes(oldSize, f.size.Load())
@@ -1424,10 +1440,162 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 	}
 
 	oldSize := rf.size.Load()
-	if oldSize >= newSize {
+	if oldSize >= newSize || mode&linux.FALLOC_FL_KEEP_SIZE != 0 {
 		return nil
 	}
 	return rf.growLocked(newSize)
+}
+
+// punchHoleLocked implements fallocate(FALLOC_FL_PUNCH_HOLE |
+// FALLOC_FL_KEEP_SIZE) of [offset, end), as Linux's
+// mm/shmem.c:shmem_fallocate() does: the file gives up the pages that the
+// range covers whole, and the bytes that it covers of the pages at its edges
+// read as zeroes; the file's size stays. Shared mappings of the file see the
+// zeroes; the copies of its pages that MAP_PRIVATE mappings made stay theirs.
+//
+// Preconditions:
+//   - rf.inode.mu is locked.
+//   - offset < end.
+func (rf *regularFile) punchHoleLocked(ctx context.Context, offset, end uint64) error {
+	if rf.inode.fs.diskVolume != nil {
+		if err := rf.ensureDiskData(); err != nil {
+			return err
+		}
+		rf.mapsMu.Lock()
+		rf.diskIOMu.Lock()
+		// The volume's object is the file's data and shared mappings' pages:
+		// the host frees and zeroes what they map.
+		cloned, err := rf.inode.fs.diskVolume.Repository.PunchHoleWithCoW(
+			rf.inode.fs.diskVolume.Branch, rf.inode.ino, int64(offset), int64(end-offset), func() {
+				rf.invalidateDiskIOLocked()
+			})
+		rf.diskIOMu.Unlock()
+		if err == nil && cloned {
+			// The file's translations map the object that it had.
+			rf.resetDiskMapLocked(memmap.InvalidateOpts{})
+		}
+		rf.mapsMu.Unlock()
+		if err != nil {
+			return diskVolumeError("punch file hole", err)
+		}
+		if cloned {
+			rf.noteDiskLayoutChange()
+		}
+		rf.inode.touchCMtimeLocked()
+		return rf.inode.fs.persistDiskMetadata(&rf.inode)
+	}
+
+	rf.mapsMu.Lock()
+	defer rf.mapsMu.Unlock()
+	rf.dataMu.Lock()
+	if rf.seals&linux.F_SEAL_WRITE != 0 {
+		rf.dataMu.Unlock()
+		return linuxerr.EPERM
+	}
+	// whole is the pages that the hole covers whole; the pages at its edges
+	// keep the bytes outside it.
+	wholeStart, _ := hostarch.PageRoundUp(offset)
+	whole := memmap.MappableRange{Start: wholeStart, End: hostarch.PageRoundDown(end)}
+	var edges [2]memmap.MappableRange
+	if whole.Start > whole.End {
+		// The hole lies within one page.
+		edges[0] = memmap.MappableRange{Start: offset, End: end}
+		whole = memmap.MappableRange{}
+	} else {
+		edges[0] = memmap.MappableRange{Start: offset, End: whole.Start}
+		edges[1] = memmap.MappableRange{Start: whole.End, End: end}
+	}
+	// Zeroing an edge writes the page, which must be the file's own (see
+	// copyOnWriteLocked); its translations map the copy after.
+	var edgePages []memmap.MappableRange
+	for _, edge := range edges {
+		if edge.Length() == 0 || rf.data.IsEmptyRange(edge) {
+			continue
+		}
+		pageEnd, _ := hostarch.PageRoundUp(edge.End)
+		page := memmap.MappableRange{Start: hostarch.PageRoundDown(edge.Start), End: pageEnd}
+		if rf.cow != nil && !rf.cow.IsEmptyRange(page) {
+			edgePages = append(edgePages, page)
+		}
+	}
+	if len(edgePages) != 0 {
+		rf.dataMu.Unlock()
+		for _, page := range edgePages {
+			rf.mappings.Invalidate(page, memmap.InvalidateOpts{})
+		}
+		rf.dataMu.Lock()
+		for _, page := range edgePages {
+			if err := rf.copyOnWriteLocked(ctx, page); err != nil {
+				rf.dataMu.Unlock()
+				return err
+			}
+		}
+	}
+	for _, edge := range edges {
+		if edge.Length() == 0 {
+			continue
+		}
+		if err := rf.zeroLocked(edge); err != nil {
+			rf.dataMu.Unlock()
+			return err
+		}
+	}
+	// The pages leave the file before its translations do, so that a fault
+	// in between gives a mapping a new page of zeroes; the file keeps its
+	// references to them until no translation maps them.
+	var freed []memmap.FileRange
+	if whole.Length() != 0 {
+		if rf.cow != nil {
+			rf.cow.RemoveRange(whole)
+			if rf.cow.IsEmpty() {
+				rf.cow = nil
+			}
+		}
+		rf.data.RemoveRangeWith(whole, func(seg fsutil.FileRangeIterator) {
+			freed = append(freed, seg.FileRange())
+		})
+	}
+	rf.dataMu.Unlock()
+	if whole.Length() != 0 {
+		// Compare Linux's mm/shmem.c:shmem_fallocate() =>
+		// mm/memory.c:unmap_mapping_range(even_cows=0).
+		rf.mappings.Invalidate(whole, memmap.InvalidateOpts{})
+	}
+	var pages uint64
+	for _, fr := range freed {
+		rf.inode.fs.mf.DecRef(fr)
+		pages += fr.Length() >> hostarch.PageShift
+	}
+	rf.inode.fs.unaccountPages(pages)
+	rf.inode.touchCMtimeLocked()
+	return nil
+}
+
+// zeroLocked zeroes the file's data in mr. Gaps in the file's data already
+// read as zeroes.
+//
+// Preconditions:
+//   - rf.dataMu is locked for writing.
+//   - rf's pages in mr are its own (see copyOnWriteLocked).
+func (rf *regularFile) zeroLocked(mr memmap.MappableRange) error {
+	for seg := rf.data.LowerBoundSegment(mr.Start); seg.Ok() && seg.Start() < mr.End; seg = seg.NextSegment() {
+		segMR := seg.Range().Intersect(mr)
+		if segMR.Length() == 0 {
+			continue
+		}
+		ims, mappingLease, err := memmap.MapInternalWithLease(rf.inode.fs.mf, seg.FileRangeOf(segMR), hostarch.Write)
+		if err != nil {
+			return err
+		}
+		_, err = safemem.ZeroSeq(ims)
+		if mappingLease != nil {
+			mappingLease.Release()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.

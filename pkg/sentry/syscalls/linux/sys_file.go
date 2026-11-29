@@ -1709,6 +1709,29 @@ func renameat(t *kernel.Task, olddirfd int32, oldpathAddr hostarch.Addr, newdirf
 	})
 }
 
+// fallocateModes are the operations of fallocate(2), which a mode names one
+// of; FALLOC_FL_KEEP_SIZE qualifies some of them.
+const fallocateModes = linux.FALLOC_FL_PUNCH_HOLE | linux.FALLOC_FL_COLLAPSE_RANGE | linux.FALLOC_FL_ZERO_RANGE | linux.FALLOC_FL_INSERT_RANGE | linux.FALLOC_FL_UNSHARE_RANGE
+
+// fallocateModeValid returns whether mode names one operation of
+// fallocate(2), as Linux's fs/open.c:vfs_fallocate() checks; whether the file
+// supports it is its filesystem's to say.
+func fallocateModeValid(mode uint64) bool {
+	if mode&^uint64(fallocateModes|linux.FALLOC_FL_KEEP_SIZE) != 0 {
+		return false
+	}
+	switch mode & fallocateModes {
+	case 0, linux.FALLOC_FL_UNSHARE_RANGE, linux.FALLOC_FL_ZERO_RANGE:
+		return true
+	case linux.FALLOC_FL_PUNCH_HOLE:
+		return mode&linux.FALLOC_FL_KEEP_SIZE != 0
+	case linux.FALLOC_FL_COLLAPSE_RANGE, linux.FALLOC_FL_INSERT_RANGE:
+		return mode&linux.FALLOC_FL_KEEP_SIZE == 0
+	default:
+		return false
+	}
+}
+
 // Fallocate implements linux system call fallocate(2).
 func Fallocate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	fd := args[0].Int()
@@ -1725,8 +1748,8 @@ func Fallocate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	if !file.IsWritable() {
 		return 0, nil, linuxerr.EBADF
 	}
-	if mode != 0 {
-		return 0, nil, linuxerr.ENOTSUP
+	if !fallocateModeValid(mode) {
+		return 0, nil, linuxerr.EOPNOTSUPP
 	}
 	if offset < 0 || length <= 0 {
 		return 0, nil, linuxerr.EINVAL
@@ -1739,9 +1762,9 @@ func Fallocate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	// As Linux, refuse only an allocation that grows the file past
 	// RLIMIT_FSIZE (mm/shmem.c:shmem_fallocate() =>
 	// fs/attr.c:inode_newsize_ok()): one ending at the limit, or within the
-	// file, succeeds.
+	// file, succeeds. A hole grows nothing.
 	limit := limits.FromContext(t).Get(limits.FileSize).Cur
-	if uint64(size) > limit {
+	if uint64(size) > limit && mode&linux.FALLOC_FL_PUNCH_HOLE == 0 {
 		stat, err := file.Stat(t, vfs.StatOptions{Mask: linux.STATX_SIZE})
 		if err != nil {
 			return 0, nil, err

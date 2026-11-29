@@ -144,6 +144,28 @@ func (cache *fileCache) truncate(newSize, oldSize uint64, mf *pgalloc.MemoryFile
 	cache.dataMu.Unlock()
 }
 
+// drop removes the cached pages in mr and their translations, which then
+// read the server's data again. The copies that MAP_PRIVATE mappings made of
+// them stay theirs, as on Linux.
+//
+// Preconditions: mr is page-aligned.
+func (cache *fileCache) drop(mr memmap.MappableRange, mf *pgalloc.MemoryFile) {
+	var freed []memmap.FileRange
+	cache.dataMu.Lock()
+	cache.dirty.KeepClean(mr)
+	cache.cow.RemoveRange(mr)
+	cache.data.RemoveRangeWith(mr, func(seg fsutil.FileRangeIterator) {
+		freed = append(freed, seg.FileRange())
+	})
+	cache.dataMu.Unlock()
+	cache.mapsMu.Lock()
+	cache.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+	cache.mapsMu.Unlock()
+	for _, fr := range freed {
+		mf.DecRef(fr)
+	}
+}
+
 // prepareLiveFork revokes current translations and records every cached page
 // as shared with the impending child branch.
 func (cache *fileCache) prepareLiveFork() {
@@ -355,8 +377,28 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		Mode:   uint32(mode),
 	}
 	i := fd.inode()
+	// A hole or a zeroed range replaces what the mmap cache holds of it.
+	// Compare Linux's fs/fuse/file.c:fuse_file_fallocate(): the server's
+	// operation keeps the bytes of the edge pages outside the range, so their
+	// dirty pages are written back first, and the cached pages are dropped
+	// after.
+	zeroes := mode&(linux.FALLOC_FL_PUNCH_HOLE|linux.FALLOC_FL_ZERO_RANGE) != 0
+	var mr memmap.MappableRange
+	if zeroes {
+		end, ok := hostarch.PageRoundUp(offset + length)
+		if !ok || offset+length < offset {
+			return linuxerr.EFBIG
+		}
+		mr = memmap.MappableRange{Start: hostarch.PageRoundDown(offset), End: end}
+		if err := fd.writebackRange(ctx, mr, i.size.Load()); err != nil {
+			return err
+		}
+	}
 	if err := i.call(ctx, linux.FUSE_FALLOCATE, &in, nil); err != nil {
 		return err
+	}
+	if zeroes {
+		i.cache.drop(mr, i.fs.mf)
 	}
 	i.attrMu.Lock()
 	defer i.attrMu.Unlock()
@@ -616,21 +658,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	if err := fd.writebackRange(ctx, mr, inode.size.Load()); err != nil {
 		return 0, offset, err
 	}
-	cache := inode.cache
-	var freed []memmap.FileRange
-	cache.dataMu.Lock()
-	cache.dirty.KeepClean(mr)
-	cache.cow.RemoveRange(mr)
-	cache.data.RemoveRangeWith(mr, func(seg fsutil.FileRangeIterator) {
-		freed = append(freed, seg.FileRange())
-	})
-	cache.dataMu.Unlock()
-	cache.mapsMu.Lock()
-	cache.mappings.Invalidate(mr, memmap.InvalidateOpts{})
-	cache.mapsMu.Unlock()
-	for _, fr := range freed {
-		inode.fs.mf.DecRef(fr)
-	}
+	inode.cache.drop(mr, inode.fs.mf)
 
 	n, offset, err := inode.fs.Write(ctx, fd, offset, src)
 	if n == 0 {

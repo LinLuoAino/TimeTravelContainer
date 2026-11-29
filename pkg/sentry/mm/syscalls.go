@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // HandleUserFault handles an application page fault. sp is the faulting
@@ -1329,6 +1330,94 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 	// to the rest (but returns ENOMEM from the system call, as it should)." -
 	// madvise(2)
 	if hadvgap {
+		return linuxerr.ENOMEM
+	}
+	return nil
+}
+
+// RemoveFileData implements madvise(MADV_REMOVE), as Linux's
+// mm/madvise.c:madvise_remove() does: the files that the shared mappings of
+// [addr, addr+length) map give up their data there, as
+// fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) of the mapped file
+// ranges would, and read as zeroes after. Like Linux, it stops at the first
+// mapping that it cannot do this for: one that is locked or anonymous
+// (EINVAL), or private or never writable (EACCES); and if part of the range
+// is unmapped, it does the rest and fails with ENOMEM.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) RemoveFileData(ctx context.Context, addr hostarch.Addr, length uint64) error {
+	addr = hostarch.UntaggedUserAddr(addr)
+	ar, err := madviseAddrRange(addr, length)
+	if err != nil {
+		return err
+	}
+	if length == 0 {
+		return nil
+	}
+	type hole struct {
+		fd     *vfs.FileDescription
+		offset uint64
+		length uint64
+	}
+	var (
+		holes    []hole
+		vmaErr   error
+		unmapped bool
+	)
+	mm.mappingMu.RLock()
+	next := ar.Start
+	for vseg := mm.vmas.LowerBoundSegment(ar.Start); vseg.Ok() && vseg.Start() < ar.End; vseg = vseg.NextSegment() {
+		if vseg.Start() > next {
+			unmapped = true
+		}
+		vsegAR := vseg.Range().Intersect(ar)
+		next = vsegAR.End
+		vma := vseg.ValuePtr()
+		if vma.mlockMode != memmap.MLockNone {
+			vmaErr = linuxerr.EINVAL
+			break
+		}
+		fd, ok := vma.id.(*vfs.FileDescription)
+		if vma.mappable == nil || !ok {
+			vmaErr = linuxerr.EINVAL
+			break
+		}
+		if vma.private || !vma.maxPerms.Write {
+			vmaErr = linuxerr.EACCES
+			break
+		}
+		// The file's description outlives the mapping that mmap(2) gave it
+		// to, which a concurrent munmap(2) may remove: Linux takes a
+		// reference too, since it punches the hole without mmap_lock.
+		fd.IncRef()
+		holes = append(holes, hole{
+			fd:     fd,
+			offset: vma.off + uint64(vsegAR.Start-vseg.Start()),
+			length: uint64(vsegAR.Length()),
+		})
+	}
+	if vmaErr == nil && next < ar.End {
+		unmapped = true
+	}
+	mm.mappingMu.RUnlock()
+
+	// The files' translations go with their data, which takes the
+	// MemoryManager's locks (memmap.MappingSpace.Invalidate).
+	for i, h := range holes {
+		if err == nil {
+			err = h.fd.Allocate(ctx, linux.FALLOC_FL_PUNCH_HOLE|linux.FALLOC_FL_KEEP_SIZE, h.offset, h.length)
+		}
+		h.fd.DecRef(ctx)
+		holes[i].fd = nil
+	}
+	if err != nil {
+		return err
+	}
+	if vmaErr != nil {
+		return vmaErr
+	}
+	if unmapped {
 		return linuxerr.ENOMEM
 	}
 	return nil

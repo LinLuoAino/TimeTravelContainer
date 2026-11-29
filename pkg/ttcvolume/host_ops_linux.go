@@ -27,6 +27,19 @@ func allocateFile(file *os.File, offset, length int64) error {
 	return unix.Fallocate(int(file.Fd()), 0, offset, length)
 }
 
+// reserveFile reserves the host blocks of [offset, offset+length) of file
+// without changing its size.
+func reserveFile(file *os.File, offset, length int64) error {
+	return unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_KEEP_SIZE, offset, length)
+}
+
+// punchFile frees the host blocks of [offset, offset+length) of file, which
+// then reads as zeroes, without changing its size. It fails with EOPNOTSUPP
+// on a host filesystem that cannot.
+func punchFile(file *os.File, offset, length int64) error {
+	return unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, offset, length)
+}
+
 // directoryFDPath returns a path that names the open directory dir.
 func directoryFDPath(dir *os.File) (string, error) {
 	return fmt.Sprintf("/proc/self/fd/%d", dir.Fd()), nil

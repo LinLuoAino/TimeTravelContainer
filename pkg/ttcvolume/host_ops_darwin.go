@@ -46,24 +46,51 @@ func syncFileData(file *os.File) error {
 // allocateFile implements Linux fallocate(mode=0) semantics as closely as
 // Darwin permits: reserve additional blocks from the physical EOF, then grow
 // the logical size to the requested end. Existing ranges need no logical
-// change and APFS may already represent them sparsely.
+// change and APFS may already represent them sparsely; a range within the
+// file leaves its size alone, as on Linux.
 func allocateFile(file *os.File, offset, length int64) error {
 	end := offset + length
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	if end > info.Size() {
-		store := &unix.Fstore_t{
-			Flags:   unix.F_ALLOCATEALL,
-			Posmode: unix.F_PEOFPOSMODE,
-			Length:  end - info.Size(),
-		}
-		if err := unix.FcntlFstore(file.Fd(), unix.F_PREALLOCATE, store); err != nil {
-			return err
-		}
+	if end <= info.Size() {
+		return nil
+	}
+	if err := preallocateFile(file, end-info.Size()); err != nil {
+		return err
 	}
 	return file.Truncate(end)
+}
+
+// reserveFile reserves the host blocks of [offset, offset+length) of file
+// without changing its size, as Linux fallocate(FALLOC_FL_KEEP_SIZE).
+func reserveFile(file *os.File, offset, length int64) error {
+	end := offset + length
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if end <= info.Size() {
+		return nil
+	}
+	return preallocateFile(file, end-info.Size())
+}
+
+// preallocateFile reserves length bytes of blocks after file's physical EOF.
+func preallocateFile(file *os.File, length int64) error {
+	store := &unix.Fstore_t{
+		Flags:   unix.F_ALLOCATEALL,
+		Posmode: unix.F_PEOFPOSMODE,
+		Length:  length,
+	}
+	return unix.FcntlFstore(file.Fd(), unix.F_PREALLOCATE, store)
+}
+
+// punchFile fails with EOPNOTSUPP: the caller writes zeroes over the range,
+// which reads as a hole would.
+func punchFile(file *os.File, offset, length int64) error {
+	return unix.EOPNOTSUPP
 }
 
 // directoryFDPath returns a path that names the open directory dir. Darwin

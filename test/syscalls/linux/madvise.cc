@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -253,6 +258,98 @@ TEST_F(MadviseDontneedHugePageSubrangeTest, ThreeHugePagesPartialEnd) {
 TEST_F(MadviseDontneedHugePageSubrangeTest, ThreeHugePagesPartialStartAndEnd) {
   ASSERT_NO_ERRNO(GetAndFillHugePages(kHugePageSize * 3));
   TestMadvDontneedSubrange(kHugePageSize / 2, kHugePageSize * 5 / 2);
+}
+
+// MADV_REMOVE frees the backing store of a shared mapping's pages, which then
+// read as zeroes.
+TEST(MadviseRemoveTest, ZerosSharedAnonPages) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(3 * kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  memset(m.ptr(), 3, m.len());
+  char* const p = static_cast<char*>(m.ptr());
+  ASSERT_THAT(madvise(p + kPageSize, kPageSize, MADV_REMOVE),
+              SyscallSucceeds());
+  auto const v = m.view();
+  for (size_t i = 0; i < v.size(); ++i) {
+    EXPECT_EQ(v[i], i >= kPageSize && i < 2 * kPageSize ? 0 : 3)
+        << "at offset " << i;
+  }
+  // A process that shares the mapping sees the same.
+  const auto rest = [&] {
+    TEST_CHECK(p[kPageSize] == 0);
+    TEST_CHECK(p[0] == 3);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// For a shared mapping of a file, MADV_REMOVE punches a hole in the file.
+TEST(MadviseRemoveTest, PunchesSharedFile) {
+  TempPath f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      /* parent = */ GetAbsoluteTestTmpdir(),
+      /* content = */ std::string(3 * kPageSize, 6),
+      TempPath::kDefaultFileMode));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(f.path(), O_RDWR));
+  Mapping m = ASSERT_NO_ERRNO_AND_VALUE(Mmap(nullptr, 3 * kPageSize,
+                                             PROT_READ | PROT_WRITE,
+                                             MAP_SHARED, fd.get(), 0));
+  char* const p = static_cast<char*>(m.ptr());
+  int ret = madvise(p + kPageSize, kPageSize, MADV_REMOVE);
+  if (ret != 0 && errno == EOPNOTSUPP) {
+    GTEST_SKIP() << "the test directory's filesystem punches no holes";
+  }
+  ASSERT_THAT(ret, SyscallSucceeds());
+  std::string got(3 * kPageSize, 'x');
+  ASSERT_THAT(pread(fd.get(), got.data(), got.size(), 0),
+              SyscallSucceedsWithValue(got.size()));
+  auto const v = m.view();
+  for (size_t i = 0; i < v.size(); ++i) {
+    const char want = i >= kPageSize && i < 2 * kPageSize ? 0 : 6;
+    ASSERT_EQ(v[i], want) << "mapping at offset " << i;
+    ASSERT_EQ(got[i], want) << "file at offset " << i;
+  }
+  struct stat st;
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(3 * kPageSize));
+}
+
+// MADV_REMOVE needs a shared mapping that may be written: an anonymous
+// private one has no file (EINVAL); a private file mapping, or a shared one
+// of a file opened read-only, may not write it (EACCES).
+TEST(MadviseRemoveTest, NeedsWritableSharedFileMapping) {
+  auto anon = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  EXPECT_THAT(madvise(anon.ptr(), anon.len(), MADV_REMOVE),
+              SyscallFailsWithErrno(EINVAL));
+
+  TempPath f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      /* parent = */ GetAbsoluteTestTmpdir(),
+      /* content = */ std::string(kPageSize, 6), TempPath::kDefaultFileMode));
+  FileDescriptor rw = ASSERT_NO_ERRNO_AND_VALUE(Open(f.path(), O_RDWR));
+  Mapping priv = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE, rw.get(), 0));
+  EXPECT_THAT(madvise(priv.ptr(), priv.len(), MADV_REMOVE),
+              SyscallFailsWithErrno(EACCES));
+
+  FileDescriptor ro = ASSERT_NO_ERRNO_AND_VALUE(Open(f.path(), O_RDONLY));
+  Mapping shared = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, ro.get(), 0));
+  EXPECT_THAT(madvise(shared.ptr(), shared.len(), MADV_REMOVE),
+              SyscallFailsWithErrno(EACCES));
+  ExpectAllMappingBytes(shared, 6);
+}
+
+// MADV_REMOVE does what it can of a range with a hole in it, and fails with
+// ENOMEM.
+TEST(MadviseRemoveTest, UnmappedHole) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(3 * kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  memset(m.ptr(), 3, m.len());
+  char* const p = static_cast<char*>(m.ptr());
+  ASSERT_THAT(munmap(p + kPageSize, kPageSize), SyscallSucceeds());
+  EXPECT_THAT(madvise(p, 3 * kPageSize, MADV_REMOVE),
+              SyscallFailsWithErrno(ENOMEM));
+  EXPECT_EQ(p[0], 0);
+  EXPECT_EQ(p[2 * kPageSize], 0);
 }
 
 TEST(MadviseDontforkTest, AddressLength) {

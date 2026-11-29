@@ -371,6 +371,10 @@ type Repository struct {
 	// files of 64 MiB kept 20 GB on the host's disk until a dehydration.
 	pendingReclaimBytes uint64
 	knownDirs           map[string]struct{}
+	// pendingPointers holds, by branch, the pointers that forks failed to
+	// write after sealing the branches' working origins. Guarded by
+	// operationMu.
+	pendingPointers map[string]pendingPointer
 
 	// metadata is the decoded view of each locally-used branch. The journal is
 	// authoritative and is replayed when a branch first becomes active.
@@ -2050,7 +2054,52 @@ func (r *Repository) withLock(fn func() error) (result error) {
 			result = errors.Join(result, r.graph.EndExternalTransaction())
 		}()
 	}
+	r.publishPendingPointersLocked()
 	return fn()
+}
+
+// pendingPointer is a branch pointer that a fork failed to write after its
+// graph transaction sealed the branch's working origin (see beginFork).
+type pendingPointer struct {
+	// sealed is the pointer as the fork read it, on the origin it sealed;
+	// published is the one it failed to write, on the branch's fresh origin.
+	sealed, published Branch
+	// childRoots are the graph roots of the child that the fork did not
+	// publish.
+	childRoots []string
+	// err is why the pointer could not be written, the last time.
+	err error
+}
+
+// publishPendingPointersLocked publishes, before an operation of the
+// repository, the branch pointers that forks failed to write after they sealed
+// the branches' working origins, and releases the roots of the children those
+// forks did not publish. A pointer that another process has rewritten since,
+// as a reopen's recovery does, is left as it is. One that still cannot be
+// written waits for the next operation: until then, its branch's metadata
+// operations fail as its write did (see commitMetadata), and other branches'
+// go on, as do removals that would make room for it. The flock and
+// operationMu must be held by the caller.
+func (r *Repository) publishPendingPointersLocked() {
+	for id, pending := range r.pendingPointers {
+		current, err := r.readBranch(id)
+		switch {
+		case err == nil && current.Generation == pending.sealed.Generation && current.WorkingSnapshot == pending.sealed.WorkingSnapshot:
+			if err := r.writeBranch(pending.published); err != nil {
+				pending.err = err
+				r.pendingPointers[id] = pending
+				continue
+			}
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			pending.err = err
+			r.pendingPointers[id] = pending
+			continue
+		}
+		if err := r.graph.ReleaseRoots(pending.childRoots); err != nil {
+			continue
+		}
+		delete(r.pendingPointers, id)
+	}
 }
 
 // observePointerWritesLocked forgets the branch pointers that this process
@@ -2751,6 +2800,20 @@ func (r *Repository) beginFork(source, child string, externalOrigins []ttcsnapsh
 		// first-write clone in the source. Publishing the child first would let
 		// the old-generation source mutate an object now visible to the child.
 		if err := r.writeBranch(sourceBranch); err != nil {
+			// The graph transaction above sealed the source's working origin,
+			// which nothing may write again, and its pointer still names it:
+			// on a full disk, every later write, publication and fork of the
+			// branch failed, "snapshot N is not working", until a reopen's
+			// recovery gave it a fresh origin. The repository's next operation
+			// publishes the pointer this one could not, and releases the
+			// child's roots (see publishPendingPointersLocked).
+			if r.pendingPointers == nil {
+				r.pendingPointers = make(map[string]pendingPointer)
+			}
+			r.pendingPointers[source] = pendingPointer{
+				sealed: tx.source, published: sourceBranch,
+				childRoots: []string{graphRootName(child), graphBaseRootName(child)}, err: err,
+			}
 			return err
 		}
 		r.dirtyMu.Lock()

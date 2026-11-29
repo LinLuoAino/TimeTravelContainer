@@ -280,6 +280,13 @@ func (r *Repository) commitMetadata(branch *Branch, state *branchMetadata, ops [
 	if len(ops) == 0 {
 		return nil
 	}
+	// A branch whose pointer a failed fork left to publish takes no operation
+	// until it is published: one applied now would be batched on the origin
+	// that the fork sealed, and dropped as superseded once the pointer names
+	// the fresh one (see publishPendingPointersLocked).
+	if pending, ok := r.pendingPointers[branch.ID]; ok {
+		return fmt.Errorf("branch %q waits to publish the working origin that a failed fork gave it: %w", branch.ID, pending.err)
+	}
 	// metadataForBranch receives Branch by value, so its authoritative graph
 	// root correction is stored in state rather than the caller's stale branch
 	// summary. Carry that state forward while a bounded batch is pending.

@@ -2009,6 +2009,101 @@ func TestForkRefusedByAFrozenHandoffLeavesTheSourceForkable(t *testing.T) {
 	}
 }
 
+// A fork that seals its source's working origin and then cannot write the
+// source's pointer, as on a full disk, leaves the source to write, create and
+// fork again once the pointer can be written: it used to fail every one of
+// them, "snapshot N is not working", until the repository was opened again.
+func TestForkThatCannotWriteTheSourcePointerLeavesTheSourceWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a read-only directory does not stop root")
+	}
+	manager := openTestManager(t)
+	repo, err := manager.Create("fork-pointer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	ino, err := repo.CreateRegular(MainBranch, RootInode, "file", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, repo, MainBranch, ino, "before", 0)
+	if _, err := repo.CreateRegular(MainBranch, RootInode, "victim", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	branches := filepath.Join(repo.path, "branches")
+	if err := os.Chmod(branches, 0500); err != nil {
+		t.Fatal(err)
+	}
+	restored := false
+	defer func() {
+		if !restored {
+			os.Chmod(branches, 0700)
+		}
+	}()
+	if err := repo.Fork(MainBranch, "lost"); err == nil {
+		t.Fatal("a fork that could not write its source's pointer succeeded")
+	}
+	if _, err := repo.CreateRegular(MainBranch, RootInode, "blocked", 0644, 0, 0); err == nil {
+		t.Fatal("a creation succeeded while the source's pointer could not be written")
+	}
+	// Whatever an operation meanwhile reports, it must be what stays: an
+	// unlink applied on the sealed origin was dropped once the pointer moved.
+	unlinkErr := repo.Unlink(MainBranch, RootInode, "victim")
+	if err := os.Chmod(branches, 0700); err != nil {
+		t.Fatal(err)
+	}
+	restored = true
+	write(t, repo, MainBranch, ino, "after!", 0)
+	if _, err := repo.CreateRegular(MainBranch, RootInode, "new", 0644, 0, 0); err != nil {
+		t.Fatalf("creation once the pointer can be written: %v", err)
+	}
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Fork(MainBranch, "child"); err != nil {
+		t.Fatalf("fork once the pointer can be written: %v", err)
+	}
+	gone := func(r *Repository) bool {
+		_, err := r.Lookup(MainBranch, RootInode, "victim")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return err != nil
+	}
+	if gone(repo) != (unlinkErr == nil) {
+		t.Fatalf("victim gone: %v, though its unlink returned %v", gone(repo), unlinkErr)
+	}
+	reopened, err := manager.Open("fork-pointer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gone(reopened) != (unlinkErr == nil) {
+		t.Fatalf("reopened, victim gone: %v, though its unlink returned %v", gone(reopened), unlinkErr)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{graphRootName("lost"), graphBaseRootName("lost")} {
+		if _, ok := repo.graph.Root(name); ok {
+			t.Errorf("the failed fork's root %q is still in the graph", name)
+		}
+	}
+	main, err := repo.readBranch(MainBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if working, ok := repo.graph.Snapshot(ttcsnapshot.SnapshotID(main.WorkingSnapshot)); !ok || working.State != ttcsnapshot.SnapshotWorking {
+		t.Fatalf("main's working snapshot %d is %v, want working", main.WorkingSnapshot, working.State)
+	}
+	for _, branch := range []string{MainBranch, "child"} {
+		data := make([]byte, 6)
+		if n, err := repo.ReadAt(branch, ino, data, 0); err != nil || string(data[:n]) != "after!" {
+			t.Fatalf("%s reads %q, %v; want after!", branch, data[:n], err)
+		}
+	}
+}
+
 // frozenHandoffRepository returns a repository whose main branch shares
 // origin 100 with a fork "ck", with origin 100 frozen for an authority
 // handoff, as a sibling's publication freezes it.

@@ -22,8 +22,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,6 +182,105 @@ func TestSwitchThreadIDVisibility(t *testing.T) {
 		t.Errorf("sampler observed %d acked contexts with an invalid ThreadID; "+
 			"the stub published acked_time before ThreadID or cleared ThreadID "+
 			"before publishing the context state", n)
+	}
+}
+
+// spinCode is user code that never traps: for (;;) ;
+var spinCode = map[string][]byte{
+	"amd64": {0xeb, 0xfe},             // jmp .
+	"arm64": {0x00, 0x00, 0x00, 0x14}, // b .
+}
+
+// TestBusyContextsLeaveAThreadForAnother runs, in one address space, as many
+// contexts busy in user code as the Sentry has CPUs (maxSysmsgThreads) beside
+// one that makes system calls. The latter must get a sysmsg thread whenever
+// it returns from the Sentry, rather than wait until a busy one is
+// interrupted, which took up to 10 ms a system call.
+func TestBusyContextsLeaveAThreadForAnother(t *testing.T) {
+	code, ok := spinCode[runtime.GOARCH]
+	if !ok {
+		t.Skipf("no spin loop for %s", runtime.GOARCH)
+	}
+	s, as, pctx, ac := newSystrapTest(t)
+	mm := &testMemoryManager{as: as}
+	ctx := pkgcontext.Background()
+
+	fr, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("failed to allocate spin code page: %v", err)
+	}
+	bs, err := s.memoryFile.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatalf("failed to map spin code page: %v", err)
+	}
+	if _, err := safemem.CopySeq(bs, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(code))); err != nil {
+		t.Fatalf("failed to write spin code: %v", err)
+	}
+	spinAddr := userCodeAddr + hostarch.PageSize
+	if err := as.MapFile(spinAddr, s.memoryFile, fr, hostarch.AccessType{Read: true, Execute: true}, false); err != nil {
+		t.Fatalf("failed to map spin code into the stub address space: %v", err)
+	}
+
+	// syscalls returns how many system calls the context makes in period.
+	syscalls := func(period time.Duration) int {
+		calls := 0
+		for deadline := time.Now().Add(period); time.Now().Before(deadline); calls++ {
+			if _, _, err := pctx.Switch(ctx, mm, ac, 0); err != nil {
+				t.Fatalf("Switch failed after %d system calls: %v", calls, err)
+			}
+			if sysno := ac.SyscallNo(); sysno != unix.SYS_GETPID {
+				t.Fatalf("unexpected syscall %d after %d system calls", sysno, calls)
+			}
+			ac.SetReturn(0)
+		}
+		return calls
+	}
+	const period = time.Second
+	alone := syscalls(period)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	spinners := make([]*platformContext, maxSysmsgThreads)
+	for i := range spinners {
+		spinner := s.NewContext(ctx).(*platformContext)
+		spinners[i] = spinner
+		sac := arch.New(arch.Host)
+		sac.SetIP(uintptr(spinAddr))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				// A busy context is interrupted when others wait for a
+				// thread, and then runs again.
+				si, _, err := spinner.Switch(ctx, mm, sac, 0)
+				switch {
+				case err == platform.ErrContextInterrupt:
+				case err == platform.ErrContextSignal && int(si.Signo) == int(platform.SignalInterrupt):
+				default:
+					t.Errorf("spinning context: %v, signal %+v", err, si)
+					return
+				}
+			}
+		}()
+	}
+	defer func() {
+		stop.Store(true)
+		for _, spinner := range spinners {
+			spinner.Interrupt()
+		}
+		wg.Wait()
+		for _, spinner := range spinners {
+			spinner.Release()
+		}
+	}()
+	// Let the busy contexts take their threads.
+	time.Sleep(100 * time.Millisecond)
+
+	beside := syscalls(period)
+	// With a thread of its own it made 35% as many as alone, on a host of 4
+	// CPUs; waiting for a busy one to be interrupted, 1.4%.
+	if beside < alone/10 {
+		t.Errorf("%d system calls in %v beside %d busy contexts, against %d alone; want at least a tenth", beside, period, maxSysmsgThreads, alone)
 	}
 }
 

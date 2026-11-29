@@ -107,10 +107,22 @@ type requestStub struct {
 	done chan *thread
 }
 
-// maxSysmsgThreads is the maximum number of sysmsg threads that a subprocess
-// can create. It is based on base GOMAXPROCS and set once, so it must be set
-// after base GOMAXPROCS has been set (see loader.go:Args.NumCPU).
+// maxSysmsgThreads is the number of sysmsg threads of a subprocess that the
+// fast path's heuristics and the kernel's preemption expect to run at once.
+// It is based on base GOMAXPROCS and set once, so it must be set after base
+// GOMAXPROCS has been set (see loader.go:Args.NumCPU).
 var maxSysmsgThreads = 0
+
+// maxStubThreads is the maximum number of sysmsg threads that a subprocess
+// can create: twice maxSysmsgThreads. A context waits for a sysmsg thread of
+// its subprocess whenever it returns from the Sentry, and a sysmsg thread
+// running a context that never traps is not given back (Preempt does
+// nothing), so with as many threads as CPUs, a process with that many
+// threads busy in user code starved its others: an LMDB writer beside 4
+// readers on a host of 4 CPUs committed 56 times a second instead of 390.
+// More threads leave the multiplexing to the host's scheduler, as Linux's
+// own threads have it.
+var maxStubThreads = 0
 
 // maxChildThreads is the max number of all child system threads that a
 // subprocess can create, including sysmsg threads.
@@ -1171,7 +1183,7 @@ func (s *subprocess) kickSysmsgThread() bool {
 	}
 	numTimesStubKicked.Increment()
 	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
-	if s.numSysmsgThreads < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
+	if s.numSysmsgThreads < maxStubThreads && s.numSysmsgThreads < int(nrThreads) {
 		s.numSysmsgThreads++
 		s.kickSysmsgMu.Unlock()
 		if err := s.createSysmsgThread(); err != nil {

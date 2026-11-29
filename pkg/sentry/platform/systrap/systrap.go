@@ -357,8 +357,9 @@ func New(opts platform.Options) (*Systrap, error) {
 		archState.Init()
 		// Base GOMAXPROCS has been set at this point.
 		maxSysmsgThreads = gomaxprocs.Base()
+		maxStubThreads = 2 * maxSysmsgThreads
 		// Account for syscall thread.
-		maxChildThreads = maxSysmsgThreads + 1
+		maxChildThreads = maxStubThreads + 1
 		initHostMappingBudget()
 		fdbudget.AddShrinker(globalPool.shrink)
 	}

@@ -470,6 +470,14 @@ func (k *Kernel) CaptureDehydration(ctx context.Context, opts DehydrationCapture
 			return err
 		}
 		defer resumeNetwork()
+		// The capture holds the SysV SHM pages by their identities, as a
+		// fork's does: the Kernel that it rehydrates writes copies of them
+		// (its segments' CoW ranges are saved), or the next dehydration finds
+		// a page written in place under the identity that this capture holds,
+		// and takes this capture's bytes for it. fio, which keeps its jobs'
+		// state in SysV SHM, crashed on corrupt heaps after its container's
+		// second dehydration.
+		k.prepareSharedMemoryForLiveFork(ctx)
 		if err := k.invalidateUnsavableMappings(ctx); err != nil {
 			return fmt.Errorf("invalidating unsavable mappings for dehydration: %w", err)
 		}

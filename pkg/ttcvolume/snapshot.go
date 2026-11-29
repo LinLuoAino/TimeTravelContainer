@@ -736,6 +736,10 @@ func (r *Repository) importPortableSnapshotMode(source, targetBranch string) (Sn
 
 // importGraphFiles re-origins imported whole-file objects into the target
 // repository's working snapshot.
+// importCommitBatch is how many imported objects one journal transaction
+// names.
+const importCommitBatch = 512
+
 func (r *Repository) importGraphFiles(metadata *snapshotMetadata, objectsDir string, objects map[string]int64, working ttcsnapshot.SnapshotID) error {
 	translated := make(map[string]string, len(objects))
 	keys := make([]string, 0, len(objects))
@@ -743,28 +747,59 @@ func (r *Repository) importGraphFiles(metadata *snapshotMetadata, objectsDir str
 		keys = append(keys, source)
 	}
 	sort.Strings(keys)
-	for _, source := range keys {
-		size := objects[source]
-		id, err := r.graph.ReserveObject(working, ttcsnapshot.ObjectKindFile)
-		if err != nil {
-			return err
-		}
-		file, err := os.Open(filepath.Join(objectsDir, source))
-		if err != nil {
-			return err
-		}
-		err = r.data.WithGraphMutation(func() error {
-			if err := r.data.Install(id, file, size); err != nil {
+	// The objects are installed without a durability barrier each, made
+	// durable together, and only then named by the journal, a batch of them
+	// per transaction: a sync and a journal commit per object made a
+	// restore of a 400 MB checkpoint, 2,600 objects, take 17 s. The graph
+	// mutation spans it all, so that no collector reclaims an object before
+	// the journal names it.
+	var reserved []ttcsnapshot.ReservedObject
+	committed := 0
+	err := r.data.WithGraphMutation(func() error {
+		for _, source := range keys {
+			size := objects[source]
+			id, err := r.graph.ReserveObject(working, ttcsnapshot.ObjectKindFile)
+			if err != nil {
 				return err
 			}
-			return r.graph.CommitReservedObject(id, graphConstructionPin(id), uint64(size), nil, nil)
-		})
-		closeErr := file.Close()
-		if err != nil || closeErr != nil {
-			_ = r.data.Remove(id)
-			return errors.Join(err, closeErr)
+			file, err := os.Open(filepath.Join(objectsDir, source))
+			if err != nil {
+				return err
+			}
+			err = r.data.InstallDeferred(id, file, size)
+			if closeErr := file.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				_ = r.data.Remove(id)
+				return err
+			}
+			reserved = append(reserved, ttcsnapshot.ReservedObject{ID: id, Pin: graphConstructionPin(id), BulkLength: uint64(size)})
+			translated[source] = id.String()
 		}
-		translated[source] = id.String()
+		ids := make([]ttcsnapshot.ObjectID, len(reserved))
+		for i := range reserved {
+			ids[i] = reserved[i].ID
+		}
+		// The journal must never name data that a crash could lose.
+		if err := r.data.SyncObjects(ids); err != nil {
+			return err
+		}
+		for committed < len(reserved) {
+			batch := reserved[committed:min(committed+importCommitBatch, len(reserved))]
+			if err := r.graph.CommitReservedObjects(batch); err != nil {
+				return err
+			}
+			committed += len(batch)
+		}
+		return nil
+	})
+	if err != nil {
+		// What the journal names stays; the rest is nobody's.
+		for _, object := range reserved[committed:] {
+			_ = r.data.Remove(object.ID)
+		}
+		return err
 	}
 	for index := range metadata.Inodes {
 		if target, ok := translated[metadata.Inodes[index].Object]; ok {

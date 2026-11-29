@@ -51,6 +51,12 @@ const (
 	graphObservationHandoffTimeout = 30 * time.Second
 )
 
+// reclaimBatchBytes bounds in bytes what reclaimBatchObjects bounds in
+// objects: how much of the host's disk deleted files' payloads keep before
+// they are removed (see pendingReclaimBytes). It is a fence per 256 MiB that
+// files take, and a variable for tests.
+var reclaimBatchBytes uint64 = 256 << 20
+
 // ErrFinalBranch indicates that deleting a branch would leave a repository
 // without an authoritative root. Family-private repository owners may respond
 // by removing the repository itself; shared named-volume callers must retain
@@ -357,7 +363,14 @@ type Repository struct {
 	// until the graph WAL is durable: crash recovery may otherwise select the
 	// preceding root and find its payload missing.
 	pendingReclaims map[string]ttcsnapshot.ObjectID
-	knownDirs       map[string]struct{}
+	// pendingReclaimBytes is what the payloads of the files deleted since
+	// payloads were last removed take on the host's disk, whether or not
+	// their deletions are published yet. Past reclaimBatchBytes, a deletion
+	// publishes its batch and removes what nothing holds any more, as
+	// reclaimBatchObjects objects do: counted in objects alone, deleted
+	// files of 64 MiB kept 20 GB on the host's disk until a dehydration.
+	pendingReclaimBytes uint64
+	knownDirs           map[string]struct{}
 
 	// metadata is the decoded view of each locally-used branch. The journal is
 	// authoritative and is replayed when a branch first becomes active.
@@ -2610,8 +2623,36 @@ func (r *Repository) ReapOrphan(branchID string, ino uint64) error {
 			// must remain unchanged in that case.
 			return nil
 		}
+		r.notePayloadToReclaim(inode)
 		return r.commitMetadata(&branch, state, []metadataOp{{Kind: metadataDeleteInode, Number: ino}})
 	})
+}
+
+// notePayloadToReclaim counts what the payload of inode, whose deletion is
+// about to be committed, takes on the host's disk toward pendingReclaimBytes:
+// its size, or, while writes have yet to publish one, what the host has
+// allocated for it. Stating every payload made removing 20,000 files 4%
+// slower.
+func (r *Repository) notePayloadToReclaim(inode Inode) {
+	if inode.Object == "" {
+		return
+	}
+	id, err := ttcsnapshot.ParseObjectID(inode.Object)
+	if err != nil || id.Kind != ttcsnapshot.ObjectKindFile {
+		return
+	}
+	bytes := uint64(max(inode.Size, 0))
+	if bytes == 0 {
+		if bytes, err = r.data.AllocatedBytes(id); err != nil {
+			return
+		}
+	}
+	if bytes == 0 {
+		return
+	}
+	r.dirtyMu.Lock()
+	r.pendingReclaimBytes = AddBytes(r.pendingReclaimBytes, bytes)
+	r.dirtyMu.Unlock()
 }
 
 // ForkTransaction is a published but not yet committed O(1) branch fork.
@@ -4077,6 +4118,9 @@ func (r *Repository) removePendingReclaimsLocked() error {
 	for _, id := range r.pendingReclaims {
 		reclaims = append(reclaims, id)
 	}
+	// Both fences publish every batch first: each deletion counted is now
+	// either below, or a file something else still holds.
+	r.pendingReclaimBytes = 0
 	r.dirtyMu.Unlock()
 	slices.SortFunc(reclaims, ttcsnapshot.ObjectID.Compare)
 	for _, id := range reclaims {

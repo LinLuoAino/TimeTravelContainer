@@ -111,6 +111,65 @@ func TestReclaimFenceLeavesLiveFilesDataToTheFullFence(t *testing.T) {
 
 // A new file has nothing to sync but its name until something opens it to
 // write: then, and not before, the next full fence syncs its payload.
+// Deleted files' payloads leave the host's disk once they take
+// reclaimBatchBytes, however few they are: counted in objects alone, files of
+// 64 MiB that a workload made and deleted kept 20 GB on the host's disk until
+// a dehydration.
+func TestReclaimFenceBoundsDeletedBytes(t *testing.T) {
+	saved := reclaimBatchBytes
+	reclaimBatchBytes = 1 << 20
+	defer func() { reclaimBatchBytes = saved }()
+	manager := openTestManager(t)
+	repo, err := manager.Create("reclaim-bytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	payloads := func() int {
+		count := 0
+		if err := filepath.WalkDir(filepath.Join(repo.path, "data", "files"), func(_ string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".data" {
+				count++
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	content := make([]byte, 300<<10)
+	for i := range content {
+		content[i] = byte(i)
+	}
+	const files = 12
+	for iteration := 0; iteration < files; iteration++ {
+		ino, err := repo.CreateRegular(MainBranch, RootInode, "big", 0600, 0, 0)
+		if err != nil {
+			t.Fatalf("iteration %d create: %v", iteration, err)
+		}
+		write(t, repo, MainBranch, ino, string(content), 0)
+		if err := repo.Unlink(MainBranch, RootInode, "big"); err != nil {
+			t.Fatalf("iteration %d unlink: %v", iteration, err)
+		}
+		if err := repo.ReapOrphan(MainBranch, ino); err != nil {
+			t.Fatalf("iteration %d reap: %v", iteration, err)
+		}
+	}
+	// 1 MiB is four of them: the fifth deletion removes those before it.
+	if got := payloads(); got > 4 {
+		t.Fatalf("%d payloads of %d deleted files of 300 KiB are on the host's disk, want at most 4 under a bound of 1 MiB", got, files)
+	}
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if got := payloads(); got != 0 {
+		t.Fatalf("the full fence left %d payloads of deleted files", got)
+	}
+}
+
 func TestFenceSyncsANewFileOnceOpenedToWrite(t *testing.T) {
 	root := t.TempDir()
 	manager, err := OpenManager(root)

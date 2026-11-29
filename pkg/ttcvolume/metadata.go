@@ -364,9 +364,11 @@ func (r *Repository) commitMetadata(branch *Branch, state *branchMetadata, ops [
 		batch.releasePins[pin] = struct{}{}
 	}
 	// Construction pins are also bounded tail work even when create+unlink
-	// pairs collapse to no final namespace entry.
+	// pairs collapse to no final namespace entry. Deleted files' payloads are
+	// bounded in bytes as well as in objects.
+	reclaimBytes := r.pendingReclaimBytes >= reclaimBatchBytes
 	flush := batch.len()+len(batch.releasePins) >= metadataBatchOperations ||
-		len(r.pendingReclaims)+len(batch.releasePins) >= reclaimBatchObjects
+		len(r.pendingReclaims)+len(batch.releasePins) >= reclaimBatchObjects || reclaimBytes
 	r.dirtyMu.Unlock()
 	if flush {
 		if err := r.flushMetadataBatchLocked(branch.ID); err != nil {
@@ -382,7 +384,8 @@ func (r *Repository) commitMetadata(branch *Branch, state *branchMetadata, ops [
 			return fmt.Errorf("flushing bounded filesystem metadata batch: %w", err)
 		}
 		r.dirtyMu.Lock()
-		durabilityFence := len(r.pendingReclaims) >= reclaimBatchObjects || r.graph.CheckpointDue(reclaimJournalBytes)
+		durabilityFence := len(r.pendingReclaims) >= reclaimBatchObjects || reclaimBytes ||
+			r.graph.CheckpointDue(reclaimJournalBytes)
 		r.dirtyMu.Unlock()
 		if durabilityFence {
 			if err := r.reclaimFenceLocked(); err != nil {

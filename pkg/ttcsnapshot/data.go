@@ -1394,6 +1394,33 @@ func (store *LocalDataStore) Remove(id ObjectID) error {
 	return nil
 }
 
+// AllocatedBytes returns how much of the host's disk id's payload takes: its
+// allocated blocks, so a sparse payload counts what it holds. A payload that
+// is not there takes nothing.
+func (store *LocalDataStore) AllocatedBytes(id ObjectID) (uint64, error) {
+	relative, err := objectRelativePath(id)
+	if err != nil {
+		return 0, err
+	}
+	var stat unix.Stat_t
+	if store.rootFD != nil {
+		err = unix.Fstatat(int(store.rootFD.Fd()), relative, &stat, unix.AT_SYMLINK_NOFOLLOW)
+	} else {
+		path, pathErr := store.objectPath(id)
+		if pathErr != nil {
+			return 0, pathErr
+		}
+		err = unix.Lstat(path, &stat)
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return uint64(stat.Blocks) * 512, nil
+}
+
 // VerifyReferenced rejects graph metadata that names missing, truncated, or
 // non-regular bulk data. Install publishes bulk bytes before the graph WAL can
 // reference them, so any failure here indicates storage loss or a violated

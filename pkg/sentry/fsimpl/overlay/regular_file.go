@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package overlay
 
 import (
@@ -381,6 +384,25 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 		return wrappedFD.SyncData(ctx)
 	}
 	return wrappedFD.Sync(ctx)
+}
+
+// SyncFileRange implements vfs.FileRangeSyncer. Only a copied-up file has
+// pages to write out, which its upper file holds.
+func (fd *regularFileFD) SyncFileRange(ctx context.Context, offset, nbytes int64, flags uint32) error {
+	fd.mu.Lock()
+	if !fd.dentry().isCopiedUp() {
+		fd.mu.Unlock()
+		return nil
+	}
+	wrappedFD, err := fd.currentFDLocked(ctx)
+	if err != nil {
+		fd.mu.Unlock()
+		return err
+	}
+	wrappedFD.IncRef()
+	defer wrappedFD.DecRef(ctx)
+	fd.mu.Unlock()
+	return wrappedFD.SyncFileRange(ctx, offset, nbytes, flags)
 }
 
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.

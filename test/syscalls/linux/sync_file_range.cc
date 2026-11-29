@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +25,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "gmock/gmock.h"
@@ -96,7 +102,9 @@ TEST(SyncFileRangeTest, BadArgs) {
               SyscallFailsWithErrno(EINVAL));
 }
 
-TEST(SyncFileRangeTest, CannotSyncFileRangeWithWaitBefore) {
+// As on Linux, WAIT_BEFORE without WAIT_AFTER waits for the write-out that
+// an earlier WRITE started, if any.
+TEST(SyncFileRangeTest, WaitBeforeSucceeds) {
   auto tmpfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   auto f = ASSERT_NO_ERRNO_AND_VALUE(Open(tmpfile.path(), O_RDWR));
   constexpr char data[] = "some data to sync";
@@ -104,14 +112,22 @@ TEST(SyncFileRangeTest, CannotSyncFileRangeWithWaitBefore) {
 
   EXPECT_THAT(write(fd, data, sizeof(data)),
               SyscallSucceedsWithValue(sizeof(data)));
-  if (IsRunningOnGvisor()) {
-    EXPECT_THAT(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE),
-                SyscallFailsWithErrno(ENOSYS));
-    EXPECT_THAT(
-        sync_file_range(fd, 0, 0,
-                        SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE),
-        SyscallFailsWithErrno(ENOSYS));
-  }
+  EXPECT_THAT(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE),
+              SyscallSucceeds());
+  EXPECT_THAT(sync_file_range(fd, 0, 0,
+                              SYNC_FILE_RANGE_WAIT_BEFORE |
+                                  SYNC_FILE_RANGE_WRITE),
+              SyscallSucceeds());
+  EXPECT_THAT(sync_file_range(fd, 0, sizeof(data), SYNC_FILE_RANGE_WRITE),
+              SyscallSucceeds());
+  EXPECT_THAT(sync_file_range(fd, 0, 0,
+                              SYNC_FILE_RANGE_WAIT_BEFORE |
+                                  SYNC_FILE_RANGE_WAIT_AFTER),
+              SyscallSucceeds());
+  char got[sizeof(data)];
+  EXPECT_THAT(pread(fd, got, sizeof(got), 0),
+              SyscallSucceedsWithValue(sizeof(got)));
+  EXPECT_EQ(memcmp(got, data, sizeof(data)), 0);
 }
 
 }  // namespace

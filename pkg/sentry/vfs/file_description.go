@@ -802,6 +802,31 @@ func (fd *FileDescription) SyncData(ctx context.Context) error {
 	return fd.impl.Sync(ctx, SyncOptions{DataOnly: true})
 }
 
+// FileRangeSyncer is a FileDescriptionImpl that writes out its file's pages
+// itself for sync_file_range(2), as one whose pages a host file holds.
+type FileRangeSyncer interface {
+	// SyncFileRange starts, or waits for, the write-out of the dirty pages of
+	// [offset, offset+nbytes) of the file, or to its end if nbytes is 0, as
+	// flags (linux.SYNC_FILE_RANGE_*) say. Like Linux's, it writes out no
+	// metadata.
+	SyncFileRange(ctx context.Context, offset, nbytes int64, flags uint32) error
+}
+
+// SyncFileRange implements sync_file_range(2) for fd's file. One whose
+// implementation is no FileRangeSyncer starts no write-out of its own, so
+// that SYNC_FILE_RANGE_WRITE does nothing and SYNC_FILE_RANGE_WAIT_BEFORE has
+// nothing to wait for; SYNC_FILE_RANGE_WAIT_AFTER syncs the whole file, as
+// fsync(2).
+func (fd *FileDescription) SyncFileRange(ctx context.Context, offset, nbytes int64, flags uint32) error {
+	if syncer, ok := fd.impl.(FileRangeSyncer); ok {
+		return syncer.SyncFileRange(ctx, offset, nbytes, flags)
+	}
+	if flags&linux.SYNC_FILE_RANGE_WAIT_AFTER != 0 {
+		return fd.Sync(ctx)
+	}
+	return nil
+}
+
 // ConfigureMMap mutates opts to implement mmap(2) for the file represented by
 // fd.
 func (fd *FileDescription) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {

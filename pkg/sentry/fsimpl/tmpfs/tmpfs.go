@@ -1142,6 +1142,12 @@ func (i *inode) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) e
 // Note that Linux does not guarantee to return consistent data (in the case of
 // a concurrent modification), so we do not require holding inode.mu.
 func (i *inode) statTo(stat *linux.Statx) {
+	i.statToOpening(stat, false)
+}
+
+// statToOpening is statTo; opening says whether a volume file's st_blocks may
+// open its object, as fstat(2)'s may (see regularFile.statBlocks).
+func (i *inode) statToOpening(stat *linux.Statx, opening bool) {
 	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK |
 		linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_SIZE |
 		linux.STATX_BLOCKS | linux.STATX_ATIME | linux.STATX_BTIME |
@@ -1161,9 +1167,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 	switch impl := i.impl.(type) {
 	case *regularFile:
 		stat.Size = uint64(impl.size.Load())
-		// TODO(jamieliu): This should be impl.data.Span() / 512, but this is
-		// too expensive to compute here. Cache it in regularFile.
-		stat.Blocks = allocatedBlocksForSize(stat.Size)
+		stat.Blocks = impl.statBlocks(stat.Size, opening)
 	case *directory:
 		stat.Size = direntSize * (2 + uint64(impl.numChildren.Load()))
 		// stat.Blocks is 0.
@@ -1320,15 +1324,6 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 		return i.fs.persistDiskMetadata(i)
 	}
 	return nil
-}
-
-// allocatedBlocksForSize returns the number of 512B blocks needed to
-// accommodate the given size in bytes, as appropriate for struct
-// stat::st_blocks and struct statx::stx_blocks. (Note that this 512B block
-// size is independent of the "preferred block size for I/O", struct
-// stat::st_blksize and struct statx::stx_blksize.)
-func allocatedBlocksForSize(size uint64) uint64 {
-	return (size + 511) / 512
 }
 
 func (i *inode) direntType() uint8 {
@@ -1605,7 +1600,7 @@ func (fd *fileDescription) inode() *inode {
 // Stat implements vfs.FileDescriptionImpl.Stat.
 func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
 	var stat linux.Statx
-	fd.inode().statTo(&stat)
+	fd.inode().statToOpening(&stat, opts.Mask&linux.STATX_BLOCKS != 0)
 	return stat, nil
 }
 

@@ -88,6 +88,11 @@ type regularFile struct {
 	// Protected by dataMu.
 	data fsutil.FileRangeSet
 
+	// dataPages is the number of pages that data maps, which stat(2)
+	// reports as st_blocks (see statBlocks). It changes with data, with
+	// dataMu locked for writing, and is read atomically; a load counts it.
+	dataPages atomicbitops.Uint64 `state:"nosave"`
+
 	// cow contains logical file ranges whose data ranges are also owned by at
 	// least one sibling live-fork branch. It does not own MemoryFile refs. It
 	// is nil when it would be empty, as it is for most files: only a live
@@ -165,6 +170,10 @@ type regularFile struct {
 	// holds them, which copy-on-write and materialization replace (see
 	// noteDiskLayoutChange).
 	diskLayoutChanges atomicbitops.Uint64 `state:"nosave"`
+
+	// diskBlocks is what the file's st_blocks are: diskBlocksUnknown,
+	// diskBlocksDense or diskBlocksHost (see statBlocks).
+	diskBlocks atomicbitops.Uint32 `state:"nosave"`
 
 	// diskLayoutDurable is 1 more than the diskLayoutChanges that the last
 	// fsync(2), fdatasync(2) or synchronized write of the file made durable
@@ -248,6 +257,7 @@ func (rf *regularFile) afterLoad(ctx goContext.Context) {
 	if err := fsutil.RelocateFileRangeSet(ctx, rf.inode.fs.mf, &rf.data); err != nil {
 		panic(fmt.Sprintf("relocating tmpfs file data: %v", err))
 	}
+	rf.dataPages.Store(rf.data.Span() >> hostarch.PageShift)
 	if rf.cow != nil {
 		if err := fsutil.RelocateFileRangeSet(ctx, rf.inode.fs.mf, rf.cow); err != nil {
 			panic(fmt.Sprintf("relocating tmpfs file CoW metadata: %v", err))
@@ -892,6 +902,11 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		}
 		rf.size.Store(newSize)
 		rf.noteDiskLayoutChange()
+		if newSize > oldSize {
+			rf.noteDiskBlocksChange()
+		} else if newSize == 0 {
+			rf.noteDiskBlocksEmpty()
+		}
 		rf.inode.fs.adjustDiskBytes(oldSize, newSize)
 		if cloned {
 			// The file's translations map the object that it had.
@@ -951,6 +966,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		}
 	}
 	decPages := rf.data.Truncate(newSize, rf.inode.fs.mf)
+	rf.subDataPagesLocked(decPages)
 	rf.dataMu.Unlock()
 	rf.inode.fs.unaccountPages(decPages)
 	return nil
@@ -1163,6 +1179,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	// rf.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
 	rf.inode.fs.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.addDataPagesLocked(pagesAlloced)
 
 	// translateRange bounds how far Translate extends the returned translation
 	// over pages that are *already* present, beyond the allocation-bounded
@@ -1350,6 +1367,8 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 			f.resetDiskMapLocked(memmap.InvalidateOpts{})
 		}
 		f.mapsMu.Unlock()
+		// Even a failed allocation may have allocated some blocks.
+		f.noteDiskBlocksChange()
 		if err != nil {
 			return diskVolumeError("allocate file range", err)
 		}
@@ -1437,6 +1456,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 	// f.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
 	rf.inode.fs.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.addDataPagesLocked(pagesAlloced)
 	if err != nil && err != io.EOF {
 		return err
 	}
@@ -1477,6 +1497,7 @@ func (rf *regularFile) punchHoleLocked(ctx context.Context, offset, end uint64) 
 			rf.resetDiskMapLocked(memmap.InvalidateOpts{})
 		}
 		rf.mapsMu.Unlock()
+		rf.noteDiskBlocksChange()
 		if err != nil {
 			return diskVolumeError("punch file hole", err)
 		}
@@ -1555,6 +1576,7 @@ func (rf *regularFile) punchHoleLocked(ctx context.Context, offset, end uint64) 
 		}
 		rf.data.RemoveRangeWith(whole, func(seg fsutil.FileRangeIterator) {
 			freed = append(freed, seg.FileRange())
+			rf.subDataPagesLocked(seg.Range().Length() >> hostarch.PageShift)
 		})
 	}
 	rf.dataMu.Unlock()
@@ -1887,6 +1909,9 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		if done == 0 {
 			return 0, offset, stopErr
 		}
+		if uint64(offset) > oldSize {
+			f.noteDiskBlocksChange()
+		}
 		// What the write did write is the file's, as on Linux, whose write
 		// returns how much it wrote: its size and times change, and
 		// O_DSYNC syncs it. A write that stopped at a bad address used to
@@ -2033,6 +2058,13 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 		offset += fd.off
 	case linux.SEEK_END:
 		offset += int64(fd.inode().impl.(*regularFile).size.Load())
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		off, err := fd.inode().impl.(*regularFile).seekDataOrHole(ctx, offset, whence == linux.SEEK_DATA)
+		if err != nil {
+			return 0, err
+		}
+		fd.off = off
+		return off, nil
 	default:
 		return 0, linuxerr.EINVAL
 	}
@@ -2311,6 +2343,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 
 			// Write to that memory as usual.
 			seg, gap = rw.file.data.Insert(gap, gapMR, fr.Start), fsutil.FileRangeGapIterator{}
+			rw.file.addDataPagesLocked(gapMR.Length() >> hostarch.PageShift)
 		default:
 			panic("unreachable")
 		}

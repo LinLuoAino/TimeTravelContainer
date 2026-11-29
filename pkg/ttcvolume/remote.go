@@ -1236,6 +1236,15 @@ func (r *Repository) EnsureDataRange(branchID string, ino uint64, offset, length
 	return r.ensureObjectRange(inode.Object, inode.Size, offset, length)
 }
 
+// HasRemoteObjects reports whether a remote source provides bytes of any of
+// the repository's objects, which reading them fetches. Without one, every
+// object's bytes are local, or are an error to read.
+func (r *Repository) HasRemoteObjects() bool {
+	r.remoteMu.Lock()
+	defer r.remoteMu.Unlock()
+	return len(r.remoteByObject) != 0
+}
+
 func (r *Repository) ensureObjectRange(object string, size, offset, length int64) error {
 	// Empty files have no remote bytes to materialize. Return before pinning the
 	// reader; otherwise the unmatched WaitGroup reference makes source handoff

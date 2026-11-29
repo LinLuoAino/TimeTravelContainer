@@ -402,6 +402,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 		if err != nil {
 			return err
 		}
+		if rf, ok := childInode.impl.(*regularFile); ok {
+			rf.noteDiskBlocksEmpty()
+		}
 		if fs.diskVolume != nil {
 			var (
 				ino uint64
@@ -539,6 +542,7 @@ afterTrailingSymlink:
 		if err != nil {
 			return nil, err
 		}
+		childInode.impl.(*regularFile).noteDiskBlocksEmpty()
 		if fs.diskVolume != nil {
 			meta, err := fs.diskVolume.Repository.CreateRegularInode(
 				fs.diskVolume.Branch, parentDir.inode.ino, name,

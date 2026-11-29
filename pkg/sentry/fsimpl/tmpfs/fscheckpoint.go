@@ -184,5 +184,6 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 	for _, seg := range segs {
 		gap = rf.data.Insert(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
 	}
+	rf.addDataPagesLocked(n)
 	return nil
 }

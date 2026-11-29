@@ -36,11 +36,10 @@ func (fd *regularFileFD) Advise(ctx context.Context, offset, length int64, advic
 	default:
 		return nil
 	}
-	f.diskIOMu.Lock()
-	defer f.diskIOMu.Unlock()
-	file, _, err := f.openDiskIOLocked(false /* writable */, nil /* onCoW */)
+	file, unlock, err := f.diskIOForRead()
 	if err != nil {
 		return err
 	}
+	defer unlock()
 	return adviseFile(int(file.Fd()), offset, length, advice)
 }

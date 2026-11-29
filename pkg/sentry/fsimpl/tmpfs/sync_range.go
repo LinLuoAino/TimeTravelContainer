@@ -25,13 +25,12 @@ func (fd *regularFileFD) SyncFileRange(ctx context.Context, offset, nbytes int64
 	// The cached descriptor may be closed for the descriptor budget once
 	// diskIOMu is unlocked, and a wait must not hold the file's reads and
 	// writes: use a duplicate.
-	f.diskIOMu.Lock()
-	file, _, err := f.openDiskIOLocked(false /* writable */, nil /* onCoW */)
+	file, unlock, err := f.diskIOForRead()
 	hostFD := -1
 	if err == nil {
 		hostFD, err = unix.Dup(int(file.Fd()))
+		unlock()
 	}
-	f.diskIOMu.Unlock()
 	if err != nil {
 		return diskVolumeError("open regular-file data for sync_file_range", err)
 	}

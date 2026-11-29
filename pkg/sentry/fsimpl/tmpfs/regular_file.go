@@ -138,11 +138,13 @@ type regularFile struct {
 	// cache, every 64 KiB operation reopens the branch, traverses the immutable
 	// metadata layer chain, and reopens the same data object. diskIOMu is held
 	// across host I/O so a live fork or object CoW cannot close the descriptor
-	// while it is in use.
-	diskIOMu       sync.Mutex `state:"nosave"`
-	diskIOFile     *os.File   `state:"nosave"`
-	diskIOObject   string     `state:"nosave"`
-	diskIOWritable bool       `state:"nosave"`
+	// while it is in use: reads, and writes that change no object, share it
+	// (see diskIOForRead and pwrite), and what opens, copies or closes the
+	// descriptor holds it exclusively.
+	diskIOMu       sync.RWMutex `state:"nosave"`
+	diskIOFile     *os.File     `state:"nosave"`
+	diskIOObject   string       `state:"nosave"`
+	diskIOWritable bool         `state:"nosave"`
 
 	// diskIOEntry registers diskIOFile with the Sentry's budget of host
 	// file descriptors, which closes it when the Sentry nears its limit and
@@ -1661,12 +1663,11 @@ func (rf *regularFile) preadDisk(ctx context.Context, dst usermem.IOSequence, of
 			}
 		}
 	}
-	rf.diskIOMu.Lock()
-	defer rf.diskIOMu.Unlock()
-	file, _, err := rf.openDiskIOLocked(false, nil)
+	file, unlock, err := rf.diskIOForRead()
 	if err != nil {
 		return 0, err, false
 	}
+	defer unlock()
 	// Reads end at the file's size, not its object's: a sandbox that died
 	// leaves an object longer than its file where the volume never recorded
 	// a write's growth, and reads returned those bytes past st_size. Writes
@@ -1705,6 +1706,28 @@ func (rf *regularFile) preadDisk(ctx context.Context, dst usermem.IOSequence, of
 		}
 	}
 	return done, nil, true
+}
+
+// diskIOForRead returns the I/O cache's descriptor, for a read, with diskIOMu
+// held so that nothing closes it while the read uses it, and the function
+// that releases diskIOMu. While the descriptor is open and current, reads
+// share diskIOMu and run in parallel, as Linux's do: one held it
+// exclusively, and the reads of a file waited for each other's disk I/O, so
+// that four threads reading a file at random read as fast as one.
+func (rf *regularFile) diskIOForRead() (*os.File, func(), error) {
+	rf.diskIOMu.RLock()
+	if file := rf.diskIOFile; file != nil && !rf.diskIOStale.Load() {
+		rf.diskIOEntry.Used()
+		return file, rf.diskIOMu.RUnlock, nil
+	}
+	rf.diskIOMu.RUnlock()
+	rf.diskIOMu.Lock()
+	file, _, err := rf.openDiskIOLocked(false, nil)
+	if err != nil {
+		rf.diskIOMu.Unlock()
+		return nil, nil, err
+	}
+	return file, rf.diskIOMu.Unlock, nil
 }
 
 // writableDiskMap returns the mapping of the file's object that its writable
@@ -1779,35 +1802,52 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			return 0, offset, err
 		}
 		oldSize := f.size.Load()
-		// Object transitions always take mapsMu before diskIOMu. Mappings of
-		// the object that a CoW leaves remain open until nothing maps their
-		// pages: the object's bytes remain until then, and what maps them
-		// faults again before this write returns.
-		f.mapsMu.Lock()
-		f.diskIOMu.Lock()
-		file, cloned, err := f.openDiskIOLocked(true, nil)
-		if err == nil && cloned {
-			f.resetDiskMapLocked(memmap.InvalidateOpts{})
-		}
-		// On a platform whose address spaces map copies of the file's
-		// pages, the write must reach the copies too (see
-		// platform.FileCoherence). A shared mapping is of a sealed object,
-		// which the write does not change.
-		var mapped *diskMapping
 		coherence := platform.FileCoherenceFromContext(ctx)
-		if err == nil && coherence != nil && !f.mappings.IsEmpty() {
-			f.diskMapMu.Lock()
-			if m := f.diskMap; m != nil && !m.shared.Load() {
-				mapped = m
+		var (
+			file   *os.File
+			mapped *diskMapping
+		)
+		// A write whose descriptor is writable and current changes no object:
+		// it shares diskIOMu with reads (writes are serialized by inode.mu).
+		// A platform that maps copies of the file's pages updates them below,
+		// with diskIOMu held exclusively.
+		f.diskIOMu.RLock()
+		if coherence == nil && f.diskIOFile != nil && f.diskIOWritable && !f.diskIOStale.Load() {
+			f.diskIOEntry.Used()
+			file = f.diskIOFile
+			defer f.diskIOMu.RUnlock()
+		} else {
+			f.diskIOMu.RUnlock()
+			// Object transitions always take mapsMu before diskIOMu. Mappings
+			// of the object that a CoW leaves remain open until nothing maps
+			// their pages: the object's bytes remain until then, and what maps
+			// them faults again before this write returns.
+			f.mapsMu.Lock()
+			f.diskIOMu.Lock()
+			var cloned bool
+			var err error
+			file, cloned, err = f.openDiskIOLocked(true, nil)
+			if err == nil && cloned {
+				f.resetDiskMapLocked(memmap.InvalidateOpts{})
 			}
-			f.diskMapMu.Unlock()
+			// On a platform whose address spaces map copies of the file's
+			// pages, the write must reach the copies too (see
+			// platform.FileCoherence). A shared mapping is of a sealed
+			// object, which the write does not change.
+			if err == nil && coherence != nil && !f.mappings.IsEmpty() {
+				f.diskMapMu.Lock()
+				if m := f.diskMap; m != nil && !m.shared.Load() {
+					mapped = m
+				}
+				f.diskMapMu.Unlock()
+			}
+			f.mapsMu.Unlock()
+			if err != nil {
+				f.diskIOMu.Unlock()
+				return 0, offset, err
+			}
+			defer f.diskIOMu.Unlock()
 		}
-		f.mapsMu.Unlock()
-		if err != nil {
-			f.diskIOMu.Unlock()
-			return 0, offset, err
-		}
-		defer f.diskIOMu.Unlock()
 		bounce, buf := getDiskBounceBuffer(srclen)
 		defer diskBounceBufferPool.Put(bounce)
 		var done int64

@@ -1643,6 +1643,9 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		bounce, buf := getDiskBounceBuffer(srclen)
 		defer diskBounceBufferPool.Put(bounce)
 		var done int64
+		// stopErr is what stopped the write before the end of src, such as
+		// a bad address in it.
+		var stopErr error
 		for src.NumBytes() != 0 {
 			want := min(src.NumBytes(), int64(len(buf)))
 			n, readErr := src.TakeFirst64(want).CopyIn(ctx, buf[:want])
@@ -1656,19 +1659,30 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 				done += int64(written)
 				src = src.DropFirst(written)
 				if writeErr != nil {
-					return done, offset + done, writeErr
+					stopErr = writeErr
+					break
 				}
 				if written != n {
-					return done, offset + done, io.ErrShortWrite
+					stopErr = io.ErrShortWrite
+					break
 				}
 			}
 			if readErr != nil {
-				return done, offset + done, readErr
+				stopErr = readErr
+				break
 			}
 			if n == 0 {
-				return done, offset + done, io.ErrNoProgress
+				stopErr = io.ErrNoProgress
+				break
 			}
 		}
+		if done == 0 {
+			return 0, offset, stopErr
+		}
+		// What the write did write is the file's, as on Linux, whose write
+		// returns how much it wrote: its size and times change, and
+		// O_DSYNC syncs it. A write that stopped at a bad address used to
+		// leave the bytes past the file's size.
 		if end := uint64(offset + done); end > f.size.Load() {
 			f.size.Store(end)
 			f.noteDiskLayoutChange()
@@ -1710,7 +1724,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			}
 			// O_DSYNC, as fdatasync(2) (see regularFileFD.Sync).
 			if dataOnly && f.diskLayoutIsDurableLocked() {
-				return done, offset + done, nil
+				return done, offset + done, stopErr
 			}
 			changes := f.diskLayoutChanges.Load()
 			if err := f.flushDiskMetadataLocked(); err != nil {
@@ -1723,7 +1737,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			}
 			f.diskLayoutDurable = changes + 1
 		}
-		return done, offset + done, nil
+		return done, offset + done, stopErr
 	}
 
 	// Perform the write.

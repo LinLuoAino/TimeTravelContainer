@@ -176,6 +176,7 @@ go_test(
         "atime_test.go",
         "disk_read_test.go",
         "disk_volume_test.go",
+        "disk_write_test.go",
         "fdatasync_test.go",
         "pipe_test.go",
         "regular_file_test.go",

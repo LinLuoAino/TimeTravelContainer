@@ -312,34 +312,76 @@ var dataTemporarySequence atomic.Uint64
 
 const wholeFileCopyBufferSize = 1 << 20
 
-// copyWholeFile deliberately uses Read and Write instead of io.Copy. The
-// latter selects copy_file_range for two *os.File values, which would require
+// copyWholeFile copies source into the empty destination, as a volume copies
+// a shared object that a branch writes when the host cannot reflink it. It
+// copies only the extents of data that lseek(2)'s SEEK_DATA and SEEK_HOLE
+// find, and gives destination source's size, so that source's holes stay
+// holes: it read and wrote them all, and a branch's first write to a sparse
+// file of 1 GiB with 1 MiB of data copied 1 GiB onto the host's disk. A file
+// system that cannot tell holes has none.
+//
+// It deliberately uses pread and pwrite instead of io.Copy. The latter
+// selects copy_file_range for two *os.File values, which would require
 // broadening the isolated Sentry's host syscall policy for an operation that
 // is needed only when reflinks are unavailable.
 func copyWholeFile(destination, source *os.File) error {
-	buffer := make([]byte, wholeFileCopyBufferSize)
-	for {
-		read, readErr := source.Read(buffer)
-		if read > 0 {
-			written := 0
-			for written < read {
-				n, writeErr := destination.Write(buffer[written:read])
-				if writeErr != nil {
-					return writeErr
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(source.Fd()), &stat); err != nil {
+		return err
+	}
+	size := stat.Size
+	buffer := make([]byte, min(wholeFileCopyBufferSize, max(size, 1)))
+	for offset := int64(0); offset < size; {
+		data, hole, err := nextDataExtent(source, offset, size)
+		if err != nil {
+			return err
+		}
+		if data >= size {
+			break
+		}
+		for data < hole {
+			want := min(int64(len(buffer)), hole-data)
+			read, readErr := source.ReadAt(buffer[:want], data)
+			if read > 0 {
+				if _, err := destination.WriteAt(buffer[:read], data); err != nil {
+					return err
 				}
-				if n == 0 {
-					return io.ErrShortWrite
+				data += int64(read)
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					// The source is immutable; it cannot shrink.
+					return io.ErrUnexpectedEOF
 				}
-				written += n
+				return readErr
 			}
 		}
-		if errors.Is(readErr, io.EOF) {
-			return nil
-		}
-		if readErr != nil {
-			return readErr
-		}
+		offset = hole
 	}
+	return destination.Truncate(size)
+}
+
+// nextDataExtent returns the first extent of data in file at or after
+// offset, below size: its start, or size if there is none, and its end.
+func nextDataExtent(file *os.File, offset, size int64) (int64, int64, error) {
+	data, err := unix.Seek(int(file.Fd()), offset, unix.SEEK_DATA)
+	switch {
+	case errors.Is(err, unix.ENXIO):
+		return size, size, nil
+	case errors.Is(err, unix.EINVAL):
+		// The host cannot tell holes: all is data.
+		return offset, size, nil
+	case err != nil:
+		return 0, 0, err
+	}
+	if data >= size {
+		return size, size, nil
+	}
+	hole, err := unix.Seek(int(file.Fd()), data, unix.SEEK_HOLE)
+	if err != nil {
+		return 0, 0, err
+	}
+	return data, min(hole, size), nil
 }
 
 // Close releases the collector fence and any donated directory descriptor.

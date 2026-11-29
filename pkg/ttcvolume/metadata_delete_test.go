@@ -4,7 +4,9 @@
 package ttcvolume
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"testing"
 )
 
@@ -110,5 +112,59 @@ func BenchmarkDeleteFileInodes(b *testing.B) {
 		if err := applyMetadataOps(state, []metadataOp{{Kind: metadataSetInode, Inode: &inode}}); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// Publishing a batch spends the negative entries of what it deleted: the new
+// root no longer holds those names and inodes. They were kept, and a branch
+// that made and removed files grew by every name it ever removed.
+func TestPublishedDeletionsLeaveNoNegativeEntries(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("churn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	kept, err := repository.CreateRegular(MainBranch, RootInode, "kept", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const files = 1000
+	for round := 0; round < 3; round++ {
+		for i := 0; i < files; i++ {
+			if _, err := repository.CreateRegular(MainBranch, RootInode, fmt.Sprintf("f-%d-%04d", round, i), 0644, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < files; i++ {
+			if err := repository.Unlink(MainBranch, RootInode, fmt.Sprintf("f-%d-%04d", round, i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := repository.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"f-0-0000", "f-1-0500", "f-2-0999"} {
+		if _, err := repository.Lookup(MainBranch, RootInode, name); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Lookup(%q) after its removal: %v, want ErrNotExist", name, err)
+		}
+	}
+	if ino, err := repository.Lookup(MainBranch, RootInode, "kept"); err != nil || ino != kept {
+		t.Errorf("Lookup(kept) = (%d, %v), want (%d, nil)", ino, err, kept)
+	}
+	branch, err := repository.Branch(MainBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := repository.metadataForBranch(branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.mu.RLock()
+	inodes, entries := len(state.deletedInodes), len(state.deletedEntries)
+	state.mu.RUnlock()
+	if inodes != 0 || entries != 0 {
+		t.Errorf("after publishing %d removals, the branch keeps %d negative inodes and %d negative entries, want none", 3*files, inodes, entries)
 	}
 }

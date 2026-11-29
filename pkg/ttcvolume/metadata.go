@@ -471,6 +471,20 @@ func (r *Repository) flushMetadataBatchLocked(branchID string) error {
 	batch.branch.Root = root.String()
 	batch.state.mu.Lock()
 	batch.state.branch.Root = root.String()
+	// What the batch deleted, the new root no longer holds: the negative
+	// entries that hid it in the old root are spent. Kept, they grew with
+	// every name the branch ever removed, as did the Sentry, by 20 MB in
+	// each round of making and removing 20,000 files.
+	for number, operation := range batch.inodes {
+		if operation.DeleteInode != 0 {
+			delete(batch.state.deletedInodes, number)
+		}
+	}
+	for key, operation := range batch.entries {
+		if operation.DeleteEntry != nil {
+			delete(batch.state.deletedEntries, key)
+		}
+	}
 	batch.state.mu.Unlock()
 	r.dirtyMu.Lock()
 	// The operation lock ensures nobody can replace this batch while it is

@@ -632,6 +632,23 @@ func ttcVolumeFilters() seccomp.SyscallRules {
 		unix.SYS_FDATASYNC: seccomp.PerArg{
 			seccomp.NonNegativeFD{},
 		},
+		// posix_fadvise(2) advice about a volume file passes to its host
+		// object (tmpfs regularFileFD.Advise): its pages leave the host's
+		// page cache, or are read ahead.
+		unix.SYS_FADVISE64: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.FADV_DONTNEED),
+			},
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.FADV_WILLNEED),
+			},
+		},
 		// A volume without a size limit reports to statfs(2) the host
 		// filesystem that stores its repository, which it asks of the
 		// repository's directory.

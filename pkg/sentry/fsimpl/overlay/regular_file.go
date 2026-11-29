@@ -386,6 +386,17 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	return wrappedFD.Sync(ctx)
 }
 
+// Advise implements vfs.FileAdviser: the file that the overlay's file now
+// is, its upper file once copied up, takes the advice.
+func (fd *regularFileFD) Advise(ctx context.Context, offset, length int64, advice int32) error {
+	wrappedFD, err := fd.getCurrentFD(ctx)
+	if err != nil {
+		return err
+	}
+	defer wrappedFD.DecRef(ctx)
+	return wrappedFD.Advise(ctx, offset, length, advice)
+}
+
 // SyncFileRange implements vfs.FileRangeSyncer. Only a copied-up file has
 // pages to write out, which its upper file holds.
 func (fd *regularFileFD) SyncFileRange(ctx context.Context, offset, nbytes int64, flags uint32) error {

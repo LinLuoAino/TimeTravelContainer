@@ -82,6 +82,7 @@ declare_mutex(
 go_library(
     name = "tmpfs",
     srcs = [
+        "advise.go",
         "ancestry_mutex.go",
         "dentry_list.go",
         "device_file.go",
@@ -174,6 +175,7 @@ go_test(
     name = "tmpfs_test",
     size = "small",
     srcs = [
+        "advise_test.go",
         "atime_test.go",
         "disk_read_test.go",
         "disk_volume_test.go",
@@ -205,5 +207,6 @@ go_test(
         "//pkg/sentry/vfs",
         "//pkg/ttcvolume",
         "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

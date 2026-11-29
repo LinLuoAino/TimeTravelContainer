@@ -999,6 +999,7 @@ func posixLock(t *kernel.Task, args arch.SyscallArguments, file *vfs.FileDescrip
 // This implementation currently ignores the provided advice.
 func Fadvise64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	fd := args[0].Int()
+	offset := args[1].Int64()
 	length := args[2].Int64()
 	advice := args[3].Int()
 
@@ -1033,7 +1034,10 @@ func Fadvise64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	// Sure, whatever.
+	// A file whose pages a host file holds, as a TTC volume's, passes the
+	// advice on (vfs.FileAdviser); the advice is advice, and its failure is
+	// not the caller's.
+	_ = file.Advise(t, offset, length, advice)
 	return 0, nil, nil
 }
 

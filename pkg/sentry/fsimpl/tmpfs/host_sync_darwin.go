@@ -9,6 +9,12 @@ import "golang.org/x/sys/unix"
 
 func syncFileData(fd int) error { return unix.Fsync(fd) }
 
+// adviseFile: Darwin has no posix_fadvise(2); its page cache takes no
+// advice.
+func adviseFile(fd int, offset, length int64, advice int32) error {
+	return nil
+}
+
 // syncFileRange: Darwin has no sync_file_range(2). Waiting for the range's
 // write-out syncs the file's data; starting it does nothing.
 func syncFileRange(fd int, offset, nbytes int64, flags uint32) error {

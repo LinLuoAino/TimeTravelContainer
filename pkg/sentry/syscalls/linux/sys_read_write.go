@@ -611,5 +611,8 @@ func Readahead(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	if typ := stat.Mode & linux.S_IFMT; typ != linux.S_IFREG && typ != linux.S_IFBLK {
 		return 0, nil, linuxerr.EINVAL
 	}
+	// A file whose pages a host file holds reads them ahead, as for
+	// POSIX_FADV_WILLNEED (see Fadvise64).
+	_ = file.Advise(t, offset, int64(size), linux.POSIX_FADV_WILLNEED)
 	return 0, nil, nil
 }

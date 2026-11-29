@@ -812,6 +812,24 @@ type FileRangeSyncer interface {
 	SyncFileRange(ctx context.Context, offset, nbytes int64, flags uint32) error
 }
 
+// FileAdviser is a FileDescriptionImpl that acts on posix_fadvise(2) advice
+// about its file, as one whose pages a host file holds.
+type FileAdviser interface {
+	// Advise acts on advice (linux.POSIX_FADV_*) about [offset,
+	// offset+length) of the file, or about it to its end if length is 0.
+	Advise(ctx context.Context, offset, length int64, advice int32) error
+}
+
+// Advise passes posix_fadvise(2) advice about fd's file to its
+// implementation, if it is a FileAdviser. Other files ignore it: the Sentry
+// fills its caches as their files are read.
+func (fd *FileDescription) Advise(ctx context.Context, offset, length int64, advice int32) error {
+	if adviser, ok := fd.impl.(FileAdviser); ok {
+		return adviser.Advise(ctx, offset, length, advice)
+	}
+	return nil
+}
+
 // SyncFileRange implements sync_file_range(2) for fd's file. One whose
 // implementation is no FileRangeSyncer starts no write-out of its own, so
 // that SYNC_FILE_RANGE_WRITE does nothing and SYNC_FILE_RANGE_WAIT_BEFORE has

@@ -206,6 +206,18 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 	}
 
 	epState := EndpointState(e.origEndpointState)
+	// A restore draws new ISN and timestamp secrets (they are not saved), so
+	// a TIME-WAIT endpoint can no longer tell a new connection's SYN from an
+	// old duplicate: it hands a SYN of its tuple to the listener only if the
+	// SYN's sequence number is newer, which about half of those made with the
+	// new secret are not, and drops the rest until TIME-WAIT runs out, a full
+	// minute after the restore. A connect(2) whose ephemeral port made the
+	// tuple of a connection a server had closed first stalled as long. A
+	// restore drops TIME-WAIT state, as a reboot does.
+	if epState == StateTimeWait {
+		e.closeEndpointAtRestore()
+		return
+	}
 	switch {
 	case epState.connected():
 		if e.stack.AllowLiveTCPMigration() {

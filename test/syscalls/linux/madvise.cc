@@ -41,6 +41,16 @@
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
+#ifndef MADV_FREE
+#define MADV_FREE 8
+#endif
+#ifndef MADV_COLD
+#define MADV_COLD 20
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+
 namespace gvisor {
 namespace testing {
 
@@ -459,6 +469,51 @@ TEST(MadviseDontforkTest, DontforkAnonPrivate) {
   ExpectAllMappingBytes(mp1, 1);
   ExpectAllMappingBytes(mp2, 2);
   ExpectAllMappingBytes(mp3, 3);
+}
+
+// MADV_FREE lets the kernel free a private anonymous page until it is written
+// again: until then it reads as its data or as zeroes; a write sticks.
+TEST(MadviseFreeTest, PrivateAnonPage) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  memset(m.ptr(), 7, m.len());
+  ASSERT_THAT(madvise(m.ptr(), m.len(), MADV_FREE), SyscallSucceeds());
+  auto const v = m.view();
+  for (size_t i = 0; i < v.size(); i++) {
+    ASSERT_TRUE(v[i] == 7 || v[i] == 0) << "at offset " << i;
+  }
+  memset(m.ptr(), 9, kPageSize);
+  for (size_t i = 0; i < kPageSize; i++) {
+    ASSERT_EQ(v[i], 9) << "at offset " << i;
+  }
+}
+
+// MADV_FREE applies to private anonymous memory alone.
+TEST(MadviseFreeTest, RefusesSharedAndFileMappings) {
+  auto shared = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  EXPECT_THAT(madvise(shared.ptr(), shared.len(), MADV_FREE),
+              SyscallFailsWithErrno(EINVAL));
+
+  TempPath f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      /* parent = */ GetAbsoluteTestTmpdir(),
+      /* content = */ std::string(kPageSize, 6), TempPath::kDefaultFileMode));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(f.path(), O_RDWR));
+  Mapping priv = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  EXPECT_THAT(madvise(priv.ptr(), priv.len(), MADV_FREE),
+              SyscallFailsWithErrno(EINVAL));
+  ExpectAllMappingBytes(priv, 6);
+}
+
+// MADV_COLD and MADV_PAGEOUT only let the kernel reclaim pages sooner.
+TEST(MadviseHintTest, ColdAndPageoutKeepData) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  memset(m.ptr(), 3, m.len());
+  ASSERT_THAT(madvise(m.ptr(), m.len(), MADV_COLD), SyscallSucceeds());
+  ASSERT_THAT(madvise(m.ptr(), m.len(), MADV_PAGEOUT), SyscallSucceeds());
+  ExpectAllMappingBytes(m, 3);
 }
 
 }  // namespace

@@ -1237,6 +1237,19 @@ func madviseAddrRange(addr hostarch.Addr, length uint64) (hostarch.AddrRange, er
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
+	return mm.decommit(addr, length, false /* lazyFree */)
+}
+
+// LazyFree implements the semantics of Linux's madvise(MADV_FREE): the pages
+// of a private anonymous range may be freed at any time until they are written
+// again, and read before that as either their data or zeroes. LazyFree frees
+// them at once, as Decommit does. As Linux, it refuses (EINVAL) a vma that is
+// not private anonymous memory or is locked, having freed those before it.
+func (mm *MemoryManager) LazyFree(addr hostarch.Addr, length uint64) error {
+	return mm.decommit(addr, length, true /* lazyFree */)
+}
+
+func (mm *MemoryManager) decommit(addr hostarch.Addr, length uint64, lazyFree bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	ar, err := madviseAddrRange(addr, length)
 	if err != nil {
@@ -1284,6 +1297,9 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 	for vseg.Ok() && vseg.Start() < ar.End {
 		vma := vseg.ValuePtr()
 		if vma.mlockMode != memmap.MLockNone {
+			return linuxerr.EINVAL
+		}
+		if lazyFree && (vma.mappable != nil || !vma.private) {
 			return linuxerr.EINVAL
 		}
 		vsegAR := vseg.Range().Intersect(ar)

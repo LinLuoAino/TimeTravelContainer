@@ -219,6 +219,8 @@ func Madvise(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	switch adv {
 	case linux.MADV_DONTNEED:
 		return 0, nil, t.MemoryManager().Decommit(addr, length)
+	case linux.MADV_FREE:
+		return 0, nil, t.MemoryManager().LazyFree(addr, length)
 	case linux.MADV_DOFORK:
 		return 0, nil, t.MemoryManager().SetDontFork(addr, length, false)
 	case linux.MADV_DONTFORK:
@@ -231,8 +233,9 @@ func Madvise(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		// TODO(b/72045799): Core dumping isn't implemented, so these are
 		// no-ops.
 		fallthrough
-	case linux.MADV_NORMAL, linux.MADV_RANDOM, linux.MADV_SEQUENTIAL, linux.MADV_WILLNEED:
-		// Do nothing, we totally ignore the suggestions above.
+	case linux.MADV_NORMAL, linux.MADV_RANDOM, linux.MADV_SEQUENTIAL, linux.MADV_WILLNEED, linux.MADV_COLD, linux.MADV_PAGEOUT:
+		// Do nothing, we totally ignore the suggestions above. (MADV_COLD and
+		// MADV_PAGEOUT let Linux reclaim pages sooner, keeping their data.)
 		return 0, nil, nil
 	case linux.MADV_REMOVE:
 		return 0, nil, t.MemoryManager().RemoveFileData(t, addr, length)

@@ -9532,6 +9532,12 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 			}()
 		}
 	}
+	controlArgs := b.runtimeControlArgs()
+	if rawSocketsRequested(info.CapAdd, info.CapDrop) {
+		// runsc exec filters CAP_NET_RAW out of the process's capabilities
+		// unless its own flags turn raw sockets on, as the container's do.
+		controlArgs = append(controlArgs, "--net-raw=true")
+	}
 	started := time.Now()
 	status := 0
 	if embeddedRuntime(b.runsc) {
@@ -9543,9 +9549,9 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 		if request.interactive && !request.detach {
 			input = b.stdin
 		}
-		status = embeddedExec(b.runtimeControlArgs(), args, request.detach, input, b.stdout, b.stderr, nil)
+		status = embeddedExec(controlArgs, args, request.detach, input, b.stdout, b.stderr, nil)
 	} else {
-		command := runscCommand(b.runsc, append(append(b.runtimeControlArgs(), "exec"), args...)...)
+		command := runscCommand(b.runsc, append(append(controlArgs, "exec"), args...)...)
 		if !request.detach && (request.interactive || request.terminal) {
 			closeCommandStdin, err := setCommandStdin(command, b.stdin)
 			if err != nil {

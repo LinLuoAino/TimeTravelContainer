@@ -107,6 +107,7 @@ NETNS="$PREFIX-netns"
 DAEMON_STOP="$PREFIX-daemon-stop"
 STOP_POLICY="$PREFIX-stop-policy"
 PIDS_LIMIT="$PREFIX-pids-limit"
+NETRAW="$PREFIX-netraw"
 HOSTNET_PORT=$((20000 + ($$ % 30000)))
 NAT_FIXTURE_PORT=$((20000 + (($$ + 1000) % 30000)))
 PUBLISHED_PORT=$((20000 + (($$ + 2000) % 30000)))
@@ -145,7 +146,7 @@ stop_nat_fixture() {
 }
 
 cleanup() {
-  for container in "$PREFIX-busybox" "$PREFIX-alpine" "$PREFIX-python" "$PREFIX-nginx" "$PREFIX-redis" "$CONSOLE_STRESS" "$RETENTION" "$NOLOG" "$MULTI_A" "$MULTI_B" "$HOSTNET" "$VNET" "$NETNS" "$STOP_POLICY" "$PIDS_LIMIT" "$LIFECYCLE" "$ATTACH_INPUT" "$AUTO_FOREGROUND" "$AUTO_DETACHED" "$AUTO_CREATED" "$DAEMON_STOP"; do
+  for container in "$PREFIX-busybox" "$PREFIX-alpine" "$PREFIX-python" "$PREFIX-nginx" "$PREFIX-redis" "$CONSOLE_STRESS" "$RETENTION" "$NOLOG" "$MULTI_A" "$MULTI_B" "$HOSTNET" "$VNET" "$NETNS" "$STOP_POLICY" "$PIDS_LIMIT" "$NETRAW" "$LIFECYCLE" "$ATTACH_INPUT" "$AUTO_FOREGROUND" "$AUTO_DETACHED" "$AUTO_CREATED" "$DAEMON_STOP"; do
     ttc rm --force "$container" >/dev/null 2>&1 || true
   done
   ttc daemon stop >/dev/null 2>&1 || true
@@ -539,6 +540,14 @@ fi
 grep -q "does not support reading" "$TTC_E2E_ROOT/nolog.err" ||
   fail "none log-driver rejection lacked a compatibility diagnostic"
 ttc rm --force "$NOLOG"
+
+echo "== exec keeps the CAP_NET_RAW a container adds =="
+ttc run --name "$NETRAW" --detach --cap-add net_raw "$PYTHON_IMAGE" sleep 600 >/dev/null
+ttc exec "$NETRAW@main" sh -c 'set -- $(grep ^CapEff: /proc/self/status); [ $((0x$2 & 0x2000)) -ne 0 ]' ||
+  fail "exec lost the CAP_NET_RAW its container adds"
+ttc exec "$NETRAW@main" python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP).close()' ||
+  fail "exec could not open the raw socket its container permits"
+ttc rm --force "$NETRAW"
 
 echo "== detached lifecycle, tmpfs CoW, and live fork =="
 LIFECYCLE_ID=$(ttc run --name "$LIFECYCLE" --detach --read-only \

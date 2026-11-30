@@ -161,8 +161,10 @@ type regularFile struct {
 	// metadata such as size or timestamps. Publishing the immutable repository
 	// tree for every write turns a sequential download into dozens of host file
 	// creations and fsyncs per chunk. Linux does not make ordinary write(2)
-	// metadata durable until a later synchronization point, so TTC coalesces
-	// publication until close, fsync/sync, live fork, or filesystem teardown.
+	// metadata durable until a later synchronization point or its periodic
+	// writeback, so TTC coalesces publication until close, fsync/sync, live
+	// fork, filesystem teardown, or the Kernel's periodic publication (see
+	// kernel.metadataWritebackInterval).
 	diskMetadataDirty atomicbitops.Uint64
 
 	// diskLayoutChanges counts the changes to what fdatasync(2) must make

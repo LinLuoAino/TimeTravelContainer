@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -3900,6 +3901,49 @@ TEST(ProcFilesystems, Bug65172365) {
   std::string proc_filesystems =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/filesystems"));
   ASSERT_FALSE(proc_filesystems.empty());
+}
+
+// The lists of block devices exist: programs open them unconditionally, and
+// expect diskstats to list a device (CockroachDB's disk monitor does).
+TEST(ProcBlockDevices, Readable) {
+  std::string partitions =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/partitions"));
+  for (absl::string_view line :
+       absl::StrSplit(partitions, '\n', absl::SkipEmpty())) {
+    std::vector<std::string> fields =
+        absl::StrSplit(line, ' ', absl::SkipEmpty());
+    EXPECT_EQ(fields.size(), 4) << line;
+  }
+
+  std::string diskstats =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/diskstats"));
+  std::vector<std::string> lines =
+      absl::StrSplit(diskstats, '\n', absl::SkipEmpty());
+  ASSERT_FALSE(lines.empty());
+  struct stat root;
+  ASSERT_THAT(stat("/", &root), SyscallSucceeds());
+  bool root_listed = false;
+  for (const std::string& line : lines) {
+    std::vector<std::string> fields =
+        absl::StrSplit(line, ' ', absl::SkipEmpty());
+    // Major, minor, name and at least the 11 statistics of Linux 2.6.
+    ASSERT_GE(fields.size(), 14) << line;
+    uint32_t dev_major, dev_minor;
+    ASSERT_TRUE(absl::SimpleAtoi(fields[0], &dev_major)) << line;
+    ASSERT_TRUE(absl::SimpleAtoi(fields[1], &dev_minor)) << line;
+    for (size_t i = 3; i < fields.size(); i++) {
+      uint64_t value;
+      EXPECT_TRUE(absl::SimpleAtoi(fields[i], &value)) << line;
+    }
+    if (dev_major == major(root.st_dev) && dev_minor == minor(root.st_dev)) {
+      root_listed = true;
+    }
+  }
+  // gVisor lists the root filesystem, so that a program can find the device
+  // that holds its files; a host lists it only when it is a block device.
+  if (IsRunningOnGvisor()) {
+    EXPECT_TRUE(root_listed) << diskstats;
+  }
 }
 
 // Check that /proc/mounts is a symlink to self/mounts.

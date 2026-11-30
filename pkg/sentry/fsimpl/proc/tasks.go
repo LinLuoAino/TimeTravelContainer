@@ -82,10 +82,14 @@ func (fs *filesystem) newTasksInode(ctx context.Context, k *kernel.Kernel, pidns
 		log.Traceback("proc root inode has number %d", rootIno)
 	}
 
+	// The sandbox has no block devices: its list of partitions is empty, as a
+	// host's is without any, and diskstats lists only the root filesystem (see
+	// diskstatsData).
 	contents := map[string]kernfs.Inode{
 		"cmdline":        fs.newInode(ctx, root, 0444, &cmdLineData{}),
 		"cpuinfo":        fs.newInode(ctx, root, 0444, &cpuInfoData{}),
 		"devices":        fs.newInode(ctx, root, 0444, &devicesData{}),
+		"diskstats":      fs.newInode(ctx, root, 0444, &diskstatsData{}),
 		"filesystems":    fs.newInode(ctx, root, 0444, &filesystemsData{}),
 		"loadavg":        fs.newInode(ctx, root, 0444, &loadavgData{}),
 		"sys":            fs.newSysDir(ctx, root, k),
@@ -97,6 +101,7 @@ func (fs *filesystem) newTasksInode(ctx context.Context, k *kernel.Kernel, pidns
 		"modules":        fs.newInode(ctx, root, 0444, newStaticFile("")),
 		"mounts":         kernfs.NewStaticSymlink(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "self/mounts"),
 		"net":            kernfs.NewStaticSymlink(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "self/net"),
+		"partitions":     fs.newInode(ctx, root, 0444, newStaticFile("")),
 		"sentry-meminfo": fs.newInode(ctx, root, 0444, &sentryMeminfoData{}),
 		"stat":           fs.newInode(ctx, root, 0444, &statData{}),
 		"sysrq-trigger":  fs.newInode(ctx, root, 0200, newStaticFile("")),

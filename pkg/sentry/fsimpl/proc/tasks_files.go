@@ -281,6 +281,45 @@ func (*statData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	return nil
 }
 
+// diskstatsData backs /proc/diskstats.
+//
+// The sandbox has no block devices, but programs expect this file to list
+// some, as it does on every host and in other containers: CockroachDB refuses
+// to start if it is missing and panics if it is empty. So it lists one device,
+// the root filesystem of the reader, under the device number that stat(2)
+// reports for the root directory, which is how a program finds the device that
+// holds its files. Its I/O statistics are all zero.
+//
+// +stateify savable
+type diskstatsData struct {
+	dynamicBytesFileSetAttr
+}
+
+var _ dynamicInode = (*diskstatsData)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (*diskstatsData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	root := vfs.RootFromContext(ctx)
+	if !root.Ok() {
+		return nil
+	}
+	defer root.DecRef(ctx)
+	stat, err := root.Mount().Filesystem().VirtualFilesystem().StatAt(ctx, auth.CredentialsFromContext(ctx), &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+	}, &vfs.StatOptions{})
+	if err != nil {
+		return nil
+	}
+	// The fields after the device's name, as Linux 5.5 and later print them
+	// (block/genhd.c:diskstats_show): reads, merged reads, sectors read and
+	// milliseconds reading; the same for writes; I/Os in progress,
+	// milliseconds doing I/O and their weighted sum; the four of discards;
+	// flushes and milliseconds flushing.
+	fmt.Fprintf(buf, "%4d %7d rootfs 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", stat.DevMajor, stat.DevMinor)
+	return nil
+}
+
 // loadavgData backs /proc/loadavg.
 //
 // +stateify savable

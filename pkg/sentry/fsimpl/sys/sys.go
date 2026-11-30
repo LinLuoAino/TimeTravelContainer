@@ -312,6 +312,7 @@ func cpuDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) kernfs
 	if k.HostCPUTopology() != nil {
 		d.inos = hostCPUInos
 	}
+	d.cacheInos = cacheInodes(len(cpuCaches(k.FeatureSet())))
 	children := map[string]kernfs.Inode{
 		"online":   fs.newCPUFile(ctx, creds, maxCPUCores, defaultSysMode),
 		"possible": fs.newCPUFile(ctx, creds, maxCPUCores, defaultSysMode),
@@ -320,7 +321,7 @@ func cpuDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) kernfs
 	// Nothing else numbers this filesystem's inodes while it is made: the
 	// CPUs' are consecutive.
 	d.firstIno = fs.NextIno()
-	for i := uint64(1); i < d.inos*uint64(maxCPUCores); i++ {
+	for i := uint64(1); i < d.stride()*uint64(maxCPUCores); i++ {
 		fs.NextIno()
 	}
 	d.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0755)
@@ -330,8 +331,8 @@ func cpuDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) kernfs
 	return d
 }
 
-// cpuInos is how many inodes a CPU's directory holds: itself, its topology,
-// and the topology's four files.
+// cpuInos is how many inodes a CPU's directory holds, besides its caches':
+// itself, its topology, and the topology's four files.
 const cpuInos = 6
 
 // cpusDir is /sys/devices/system/cpu. The directory of each CPU, with its
@@ -349,9 +350,19 @@ type cpusDir struct {
 	// firstIno is the inode number of cpu0's directory, whose inodes and each
 	// next CPU's are numbered inos on.
 	firstIno uint64
-	// inos is how many inodes a CPU's directory holds: cpuInos, or
-	// hostCPUInos under the host CPU topology. 0 is cpuInos.
+	// inos is how many inodes a CPU's directory holds besides its caches':
+	// cpuInos, or hostCPUInos under the host CPU topology. 0 is cpuInos.
 	inos uint64
+	// cacheInos is how many inodes the cache directory of a CPU holds, after
+	// its others: none for a CPUID that describes no caches, and in what
+	// builds before saved, whose CPUs have no cache directory.
+	cacheInos uint64
+}
+
+// stride is how many inodes a CPU's directory holds, its caches' included:
+// each next CPU's are numbered that many on.
+func (d *cpusDir) stride() uint64 {
+	return d.cpuInodes() + d.cacheInos
 }
 
 // cpuInodes returns how many inodes a CPU's directory holds.
@@ -372,22 +383,39 @@ func (d *cpusDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error)
 	if !ok || err != nil || cpu >= uint64(d.cores) || strconv.FormatUint(cpu, 10) != number {
 		return nil, linuxerr.ENOENT
 	}
-	ino := d.firstIno + cpu*d.cpuInodes()
-	if t := kernel.KernelFromContext(ctx).HostCPUTopology(); t != nil && d.cpuInodes() == hostCPUInos && cpu < uint64(len(t.CPUs)) {
-		return d.hostCPUDir(ctx, t, int(cpu), ino), nil
+	k := kernel.KernelFromContext(ctx)
+	ino := d.firstIno + cpu*d.stride()
+	caches := d.cachesOf(cpuCaches(k.FeatureSet()))
+	if t := k.HostCPUTopology(); t != nil && d.cpuInodes() == hostCPUInos && cpu < uint64(len(t.CPUs)) {
+		return d.hostCPUDir(ctx, t, int(cpu), ino, caches), nil
 	}
 	// For consistency with /proc/cpuinfo, pretend all CPUs are in the same
 	// socket and each CPU is a distinct core.
 	oneMask := oneCPUMask(uint(cpu), d.cores) + "\n"
 	fullMask := fullCPUMask(d.cores) + "\n"
-	return d.fs.newDirWithIno(ctx, d.owner, ino, map[string]kernfs.Inode{
+	children := map[string]kernfs.Inode{
 		"topology": d.fs.newDirWithIno(ctx, d.owner, ino+1, map[string]kernfs.Inode{
 			"core_cpus":       d.fs.newStaticFileWithIno(ctx, d.owner, ino+2, defaultSysMode, oneMask),
 			"core_siblings":   d.fs.newStaticFileWithIno(ctx, d.owner, ino+3, defaultSysMode, fullMask),
 			"package_cpus":    d.fs.newStaticFileWithIno(ctx, d.owner, ino+4, defaultSysMode, fullMask),
 			"thread_siblings": d.fs.newStaticFileWithIno(ctx, d.owner, ino+5, defaultSysMode, oneMask),
 		}),
-	}), nil
+	}
+	if len(caches) != 0 {
+		// As CPUID describes them (see cpuid.CPUTopologyView.Fix): a core's
+		// caches are its own, the last level the package's.
+		children["cache"] = d.cacheDir(ctx, caches, func(level uint32) []int {
+			if level <= 2 {
+				return []int{int(cpu)}
+			}
+			all := make([]int, d.cores)
+			for i := range all {
+				all[i] = i
+			}
+			return all
+		}, d.cores, ino+d.cpuInodes())
+	}
+	return d.fs.newDirWithIno(ctx, d.owner, ino, children), nil
 }
 
 // IterDirents implements kernfs.inodeDirectory.IterDirents.
@@ -396,7 +424,7 @@ func (d *cpusDir) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.IterDi
 		if err := cb.Handle(vfs.Dirent{
 			Name:    "cpu" + strconv.FormatInt(cpu, 10),
 			Type:    linux.DT_DIR,
-			Ino:     d.firstIno + uint64(cpu)*d.cpuInodes(),
+			Ino:     d.firstIno + uint64(cpu)*d.stride(),
 			NextOff: offset + 1,
 		}); err != nil {
 			return offset, err

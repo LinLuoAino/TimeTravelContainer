@@ -22,8 +22,9 @@ const hostCPUInos = 16
 
 // hostCPUDir returns the directory of cpu, numbered from ino, under the host
 // CPU topology t: its place in the host's packages, dies and cores, as Linux
-// shows them, and a link to its memory node.
-func (d *cpusDir) hostCPUDir(ctx context.Context, t *cputopology.Topology, cpu int, ino uint64) kernfs.Inode {
+// shows them, a link to its memory node, and its caches: a core's first two
+// levels shared by its threads, the rest by its die.
+func (d *cpusDir) hostCPUDir(ctx context.Context, t *cputopology.Topology, cpu int, ino uint64, caches []cacheLevel) kernfs.Inode {
 	c := t.CPUs[cpu]
 	n := uint(len(t.CPUs))
 	threads, _ := cputopology.ParseCPUList(c.Threads)
@@ -37,7 +38,7 @@ func (d *cpusDir) hostCPUDir(ctx context.Context, t *cputopology.Topology, cpu i
 	file := func(off uint64, data string) kernfs.Inode {
 		return d.fs.newStaticFileWithIno(ctx, d.owner, ino+off, defaultSysMode, data+"\n")
 	}
-	return d.fs.newDirWithIno(ctx, d.owner, ino, map[string]kernfs.Inode{
+	children := map[string]kernfs.Inode{
 		fmt.Sprintf("node%d", c.Node): kernfs.NewStaticSymlink(ctx, d.owner, linux.UNNAMED_MAJOR, d.fs.devMinor, ino+1, fmt.Sprintf("../../node/node%d", c.Node)),
 		"topology": d.fs.newDirWithIno(ctx, d.owner, ino+2, map[string]kernfs.Inode{
 			"physical_package_id":  file(3, strconv.Itoa(c.Package)),
@@ -54,7 +55,16 @@ func (d *cpusDir) hostCPUDir(ctx context.Context, t *cputopology.Topology, cpu i
 			"die_cpus":             file(14, cpuMaskString(die, n)),
 			"die_cpus_list":        file(15, cputopology.FormatCPUList(die)),
 		}),
-	})
+	}
+	if len(caches) != 0 {
+		children["cache"] = d.cacheDir(ctx, caches, func(level uint32) []int {
+			if level <= 2 {
+				return threads
+			}
+			return die
+		}, n, ino+hostCPUInos)
+	}
+	return d.fs.newDirWithIno(ctx, d.owner, ino, children)
 }
 
 // newHostNodeDir returns /sys/devices/system/node under the host CPU topology

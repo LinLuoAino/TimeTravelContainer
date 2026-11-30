@@ -22,6 +22,9 @@ go_template_instance(
 go_library(
     name = "sys",
     srcs = [
+        "cpu_cache.go",
+        "cpu_cache_amd64.go",
+        "cpu_cache_arm64.go",
         "dir_refs.go",
         "kcov.go",
         "net.go",
@@ -40,6 +43,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/coverage",
+        "//pkg/cpuid",
         "//pkg/cputopology",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
@@ -62,8 +66,15 @@ go_library(
 
 go_test(
     name = "sys_test",
-    srcs = ["sys_test.go"],
+    srcs = [
+        "cpu_cache_amd64_test.go",
+        "sys_test.go",
+    ],
     embed = [":sys"],
+    deps = [
+        "//pkg/cpuid",
+        "@com_github_google_go_cmp//cmp:go_default_library",
+    ],
 )
 
 go_test(

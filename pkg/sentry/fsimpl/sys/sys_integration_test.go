@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -135,8 +136,13 @@ func TestCPUDirectories(t *testing.T) {
 	if ino := stat(last).Ino; ino != listing.Dirents()[path.Base(last)].Ino || ino != stat(last).Ino {
 		t.Errorf("%s is numbered %d, then %d, and listed as %d", last, ino, stat(last).Ino, listing.Dirents()[path.Base(last)].Ino)
 	}
-	if got := stat(last).Nlink; got != 3 {
-		t.Errorf("%s has %d links, want 3", last, got)
+	// Its own, its parent's, and its topology's and caches' directories.
+	wantLinks := uint32(3)
+	if _, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(last+"/cache"), &vfs.StatOptions{}); err == nil {
+		wantLinks++
+	}
+	if got := stat(last).Nlink; got != wantLinks {
+		t.Errorf("%s has %d links, want %d", last, got, wantLinks)
 	}
 	if cores <= 32 {
 		for name, want := range map[string]string{
@@ -157,6 +163,80 @@ func TestCPUDirectories(t *testing.T) {
 	for _, name := range []string{fmt.Sprintf("cpu%d", cores), "cpu01", "cpu", "cpu-1"} {
 		if _, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot("devices/system/cpu/"+name), &vfs.StatOptions{}); err == nil {
 			t.Errorf("devices/system/cpu/%s exists", name)
+		}
+	}
+}
+
+// Each CPU's caches are those its CPUID describes, as Linux lists them under
+// cache/index*: a core's own first two levels, the others all CPUs', as the
+// topology has them. The test kernel's CPUID is the host's, so where the host
+// lists its caches, their sizes are the same.
+func TestCPUCacheDirectories(t *testing.T) {
+	s := newTestSystem(t, "" /*pciTestDir*/)
+	defer s.Destroy()
+	cores := kernel.KernelFromContext(s.Ctx).ApplicationCores()
+	read := func(p string) string {
+		t.Helper()
+		got, err := readTestFile(s, p)
+		if err != nil {
+			t.Fatalf("reading %s: %v", p, err)
+		}
+		return strings.TrimSuffix(got, "\n")
+	}
+	for _, cpu := range []uint{0, cores - 1} {
+		dir := fmt.Sprintf("devices/system/cpu/cpu%d/cache", cpu)
+		if _, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(dir), &vfs.StatOptions{}); err != nil {
+			t.Skipf("%s: %v (a CPUID that describes no caches)", dir, err)
+		}
+		indexes := 0
+		for name := range s.ListDirents(s.PathOpAtRoot(dir)).Dirents() {
+			if strings.HasPrefix(name, "index") {
+				indexes++
+			}
+		}
+		if indexes == 0 {
+			t.Fatalf("%s lists no caches", dir)
+		}
+		for i := 0; i < indexes; i++ {
+			index := fmt.Sprintf("%s/index%d", dir, i)
+			var level, lineSize, ways, partitions, sets, size uint64
+			for name, v := range map[string]*uint64{
+				"level":                   &level,
+				"coherency_line_size":     &lineSize,
+				"ways_of_associativity":   &ways,
+				"physical_line_partition": &partitions,
+				"number_of_sets":          &sets,
+			} {
+				n, err := strconv.ParseUint(read(index+"/"+name), 10, 64)
+				if err != nil || n == 0 {
+					t.Errorf("%s/%s = %q, want a positive number", index, name, read(index+"/"+name))
+				}
+				*v = n
+			}
+			sizeText := read(index + "/size")
+			if n, err := strconv.ParseUint(strings.TrimSuffix(sizeText, "K"), 10, 64); err != nil || !strings.HasSuffix(sizeText, "K") {
+				t.Errorf("%s/size = %q, want kibibytes", index, sizeText)
+			} else {
+				size = n << 10
+			}
+			if size != lineSize*ways*partitions*sets {
+				t.Errorf("%s: size %d, but %d-byte lines, %d ways, %d partitions and %d sets", index, size, lineSize, ways, partitions, sets)
+			}
+			if typ := read(index + "/type"); typ != "Data" && typ != "Instruction" && typ != "Unified" {
+				t.Errorf("%s/type = %q", index, typ)
+			}
+			want := strconv.FormatUint(uint64(cpu), 10)
+			if level > 2 && cores > 1 {
+				want = fmt.Sprintf("0-%d", cores-1)
+			}
+			if got := read(index + "/shared_cpu_list"); got != want {
+				t.Errorf("%s/shared_cpu_list = %q, want %q", index, got, want)
+			}
+			if host, err := os.ReadFile(fmt.Sprintf("/sys/devices/system/cpu/cpu0/cache/index%d/size", i)); err == nil && cpu == 0 {
+				if got := strings.TrimSpace(string(host)); got != sizeText {
+					t.Errorf("%s/size = %q, the host's %q", index, sizeText, got)
+				}
+			}
 		}
 	}
 }

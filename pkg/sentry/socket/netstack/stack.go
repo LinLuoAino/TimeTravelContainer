@@ -1594,6 +1594,11 @@ func (s *Stack) SetRemoveConf(removeConf bool) {
 	s.Stack.SetRemoveConf(removeConf)
 }
 
+// TerminateTimeWait implements inet.TimeWaitTerminator.
+func (s *Stack) TerminateTimeWait() int {
+	return tcp.TerminateTimeWaitEndpoints(s.Stack)
+}
+
 // SetLiveForkSaveConfig implements inet.LiveForkStackConfigSaver.
 func (s *Stack) SetLiveForkSaveConfig(enabled bool) {
 	s.Stack.SetLiveForkSaveConfig(enabled)

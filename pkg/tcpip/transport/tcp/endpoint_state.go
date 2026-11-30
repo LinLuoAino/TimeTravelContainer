@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // logDisconnectOnce ensures we don't spam logs when many connections are terminated.
@@ -135,6 +136,30 @@ func (e *Endpoint) afterLoad(ctx context.Context) {
 	// its origEndpointState during Restore.
 	e.state = atomicbitops.FromUint32(uint32(StateInitial))
 	e.stack.RegisterRestoredEndpoint(e)
+}
+
+// TerminateTimeWaitEndpoints ends every endpoint of s in TIME-WAIT, as connect
+// ends one whose port it reuses, and returns how many it ended. A checkpoint
+// calls it before saving s: a restore drops TIME-WAIT endpoints anyway (see
+// Endpoint.Restore), and carrying thousands of them made each fork and
+// dehydration take seconds (20,000: a fork 3.8 s instead of 0.03 s).
+func TerminateTimeWaitEndpoints(s *stack.Stack) int {
+	n := 0
+	for _, ep := range s.RegisteredEndpoints() {
+		e, ok := ep.(*Endpoint)
+		if !ok {
+			continue
+		}
+		e.LockUser()
+		if e.EndpointState() == StateTimeWait {
+			e.transitionToStateCloseLocked()
+			e.drainClosingSegmentQueue()
+			e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+			n++
+		}
+		e.UnlockUser()
+	}
+	return n
 }
 
 // Close the endpoint during restore if terminateAtRestore was set for the endpoint.

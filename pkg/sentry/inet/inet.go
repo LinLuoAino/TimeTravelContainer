@@ -176,6 +176,14 @@ type LiveForkStackConfigSaver interface {
 	SetLiveForkSaveConfig(bool)
 }
 
+// TimeWaitTerminator is a stack that can end its TCP endpoints in TIME-WAIT,
+// which a checkpoint then need not carry: a restore drops them.
+type TimeWaitTerminator interface {
+	// TerminateTimeWait ends every TCP endpoint in TIME-WAIT and returns how
+	// many it ended.
+	TerminateTimeWait() int
+}
+
 // LiveForkStackConfigRestorer identifies a stack whose guest-managed
 // configuration was decoded from a TTC branch snapshot.
 type LiveForkStackConfigRestorer interface {

@@ -1086,6 +1086,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		netstackPauseStart := time.Now()
 		// Stack.removeConf should be true when resume=false and vice versa.
 		k.rootNetworkNamespace.Stack().SetRemoveConf(!resume)
+		terminateTimeWait(k.rootNetworkNamespace.Stack())
 		log.Infof("Pausing root network namespace")
 		k.rootNetworkNamespace.Stack().Pause()
 		defer k.rootNetworkNamespace.Stack().Resume()

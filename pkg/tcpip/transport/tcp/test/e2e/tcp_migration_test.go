@@ -233,41 +233,18 @@ func TestTCPListeningEndpointAcceptsAfterRestore(t *testing.T) {
 	}
 }
 
-// TestTCPTimeWaitTuplesConnectAfterRestore makes connections that the server
-// closes first, which leaves it a TIME-WAIT endpoint of each, saves and
-// restores the stack, and connects on the same tuples again. The restored
-// stack's ISN secret is new, so a restored TIME-WAIT endpoint would drop about
-// half of those SYNs as old duplicates, for a minute.
-func TestTCPTimeWaitTuplesConnectAfterRestore(t *testing.T) {
-	newStack := func() *stack.Stack {
-		return stack.New(stack.Options{
-			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
-			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-		})
-	}
-	const tuples = 8
-	server := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), Port: 8080}
-	client := func(i int) tcpip.FullAddress {
-		return tcpip.FullAddress{NIC: 1, Addr: server.Addr, Port: uint16(40000 + i)}
-	}
-	timeWaits := func(s *stack.Stack) int {
-		n := 0
-		for _, ep := range s.RegisteredEndpoints() {
-			if tep, ok := ep.(*tcp.Endpoint); ok && tep.EndpointState() == tcp.StateTimeWait {
-				n++
-			}
-		}
-		return n
-	}
-
-	s := newStack()
-	defer s.Destroy()
+// timeWaitStack returns a loopback stack with a listener on 127.0.0.1:8080
+// and a TIME-WAIT endpoint for each of tuples connections, from client ports
+// 40000 on, that the server closed first.
+func timeWaitStack(t *testing.T, tuples int) (*stack.Stack, *gonet.TCPListener) {
+	t.Helper()
+	s := newTimeWaitTestStack()
 	configureLoopback(t, s)
-	listener, err := gonet.ListenTCP(s, server, header.IPv4ProtocolNumber)
+	listener, err := gonet.ListenTCP(s, timeWaitServer, header.IPv4ProtocolNumber)
 	if err != nil {
 		t.Fatalf("ListenTCP: %v", err)
 	}
-	defer listener.Close()
+	server, client := timeWaitServer, timeWaitClient
 	for i := 0; i < tuples; i++ {
 		accepted := make(chan error, 1)
 		go func() {
@@ -291,16 +268,53 @@ func TestTCPTimeWaitTuplesConnectAfterRestore(t *testing.T) {
 	}
 	for deadline := time.Now().Add(5 * time.Second); timeWaits(s) != tuples; {
 		if time.Now().After(deadline) {
-			t.Fatalf("TIME-WAIT endpoints before save: got %d, want %d", timeWaits(s), tuples)
+			t.Fatalf("TIME-WAIT endpoints: got %d, want %d", timeWaits(s), tuples)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	return s, listener
+}
+
+var timeWaitServer = tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), Port: 8080}
+
+func timeWaitClient(i int) tcpip.FullAddress {
+	return tcpip.FullAddress{NIC: 1, Addr: timeWaitServer.Addr, Port: uint16(40000 + i)}
+}
+
+func newTimeWaitTestStack() *stack.Stack {
+	return stack.New(stack.Options{
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+}
+
+func timeWaits(s *stack.Stack) int {
+	n := 0
+	for _, ep := range s.RegisteredEndpoints() {
+		if tep, ok := ep.(*tcp.Endpoint); ok && tep.EndpointState() == tcp.StateTimeWait {
+			n++
+		}
+	}
+	return n
+}
+
+// TestTCPTimeWaitTuplesConnectAfterRestore makes connections that the server
+// closes first, which leaves it a TIME-WAIT endpoint of each, saves and
+// restores the stack, and connects on the same tuples again. The restored
+// stack's ISN secret is new, so a restored TIME-WAIT endpoint would drop about
+// half of those SYNs as old duplicates, for a minute.
+func TestTCPTimeWaitTuplesConnectAfterRestore(t *testing.T) {
+	const tuples = 8
+	server, client := timeWaitServer, timeWaitClient
+	s, listener := timeWaitStack(t, tuples)
+	defer s.Destroy()
+	defer listener.Close()
 
 	var buf bytes.Buffer
 	if _, err := state.Save(context.Background(), &buf, s); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	restored := newStack()
+	restored := newTimeWaitTestStack()
 	defer restored.Destroy()
 	if _, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), restored); err != nil {
 		t.Fatalf("Load: %v", err)
@@ -321,6 +335,49 @@ func TestTCPTimeWaitTuplesConnectAfterRestore(t *testing.T) {
 		cancel()
 		if err != nil {
 			t.Fatalf("DialTCPWithBind from %d after restore: %v", client(i).Port, err)
+		}
+		conn.Close()
+	}
+}
+
+// TestTCPTimeWaitTerminatedBeforeSave ends a stack's TIME-WAIT endpoints, as
+// a checkpoint does before saving it: a save then carries none of them, and
+// their tuples connect at once.
+func TestTCPTimeWaitTerminatedBeforeSave(t *testing.T) {
+	const tuples = 8
+	s, listener := timeWaitStack(t, tuples)
+	defer s.Destroy()
+	defer listener.Close()
+
+	if got := tcp.TerminateTimeWaitEndpoints(s); got != tuples {
+		t.Errorf("TerminateTimeWaitEndpoints: ended %d, want %d", got, tuples)
+	}
+	if got := timeWaits(s); got != 0 {
+		t.Errorf("TIME-WAIT endpoints after TerminateTimeWaitEndpoints: got %d, want 0", got)
+	}
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, s); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	restored := newTimeWaitTestStack()
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), restored); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	configureLoopback(t, restored)
+	if got := len(restoredEndpoints(t, restored)); got != 1 {
+		t.Errorf("restored endpoint count: got %d, want 1 (the listener)", got)
+	}
+	restored.Restore()
+
+	// The source goes on, as a live fork's does once it is resumed.
+	s.Resume()
+	for i := 0; i < tuples; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		conn, err := gonet.DialTCPWithBind(ctx, s, timeWaitClient(i), timeWaitServer, header.IPv4ProtocolNumber)
+		cancel()
+		if err != nil {
+			t.Fatalf("DialTCPWithBind from %d after TerminateTimeWaitEndpoints: %v", timeWaitClient(i).Port, err)
 		}
 		conn.Close()
 	}

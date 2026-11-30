@@ -26,6 +26,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
@@ -981,6 +982,7 @@ func (k *Kernel) pauseLiveForkNetworkStacks(allow, validate bool) (func(), error
 		if saver, ok := stack.(inet.LiveForkStackConfigSaver); ok {
 			saver.SetLiveForkSaveConfig(true)
 		}
+		terminateTimeWait(stack)
 		stack.Pause()
 		paused = append(paused, stack)
 		if validate {
@@ -991,6 +993,20 @@ func (k *Kernel) pauseLiveForkNetworkStacks(allow, validate bool) (func(), error
 		}
 	}
 	return resume, nil
+}
+
+// terminateTimeWait ends stack's TCP endpoints in TIME-WAIT before a
+// checkpoint of it. A restore drops them (they cannot tell the SYNs of a new
+// ISN secret from old ones), so carrying them only cost time: about 0.15 ms
+// each for a fork, a dehydration or a checkpoint. The source loses them too,
+// as Linux loses TIME-WAIT sockets when their table overflows; they serve only
+// segments of connections both sides have closed.
+func terminateTimeWait(stack inet.Stack) {
+	if t, ok := stack.(inet.TimeWaitTerminator); ok {
+		if n := t.TerminateTimeWait(); n != 0 {
+			log.Debugf("Ended %d TCP endpoints in TIME-WAIT before a checkpoint", n)
+		}
+	}
 }
 
 // restoreLiveForkNetworkStacks thaws all decoded Sentry-owned stacks. The root

@@ -778,6 +778,12 @@ ttc ps --all
 ttc top "$LIFECYCLE@main"
 ttc ls --tree
 ttc logs --tail 2 "$LIFECYCLE@main"
+# A fork's log holds what the fork writes after the fork.
+deadline=$(( $(date +%s) + TTC_E2E_DEADLINE_SECONDS ))
+while ! ttc logs --tail 10 "$LIFECYCLE@child" 2>/dev/null | grep -q 'tick:'; do
+  [ "$(date +%s)" -lt "$deadline" ] || fail "live-forked child did not produce console output"
+  sleep 1
+done
 ttc logs --tail 2 "$LIFECYCLE@child"
 TIMESTAMPED_LOGS=$(ttc logs --timestamps --details --since 24h --until 0s "$LIFECYCLE@child")
 echo "$TIMESTAMPED_LOGS" | grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+ FROM_FILE=lifecycle,suite=lifecycle tick:" || fail "timestamped detailed logs omitted attributes: $TIMESTAMPED_LOGS"

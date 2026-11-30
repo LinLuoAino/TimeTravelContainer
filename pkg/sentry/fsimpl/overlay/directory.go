@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package overlay
 
 import (
@@ -141,18 +144,19 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 
 // Preconditions: d.isDir().
 func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
+	var ds *[]*dentry
 	d.fs.renameMu.RLock()
-	defer d.fs.renameMu.RUnlock()
+	defer d.fs.renameMuRUnlockAndCheckDrop(ctx, &ds)
 	d.dirMu.Lock()
 	defer d.dirMu.Unlock()
-	return d.getDirentsLocked(ctx)
+	return d.getDirentsLocked(ctx, &ds)
 }
 
 // Preconditions:
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
-func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
+func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Dirent, error) {
 	if d.dirents != nil {
 		return d.dirents, nil
 	}
@@ -240,6 +244,21 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	})
 	if readdirErr != nil {
 		return nil, readdirErr
+	}
+
+	// A directory's inode number is the overlay's own (see lookupLocked), not
+	// a layer's: give each subdirectory's dirent the number stat returns, as
+	// Linux's overlayfs does, looking up those not looked up yet. Programs
+	// match the two: os.scandir's inode(), find, getcwd's fallback.
+	for i := 2; i < len(dirents); i++ {
+		if dirents[i].Type != linux.DT_DIR {
+			continue
+		}
+		child, _, err := d.fs.getChildLocked(ctx, d, dirents[i].Name, ds)
+		if err != nil || !child.isDir() {
+			continue
+		}
+		dirents[i].Ino = child.ino.Load()
 	}
 
 	// Cache dirents for future directoryFDs.

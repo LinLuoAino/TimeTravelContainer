@@ -533,7 +533,7 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 //   - d.dirMu must be locked.
 //   - d.isDir().
 func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
-	dirents, err := d.getDirentsLocked(ctx)
+	dirents, err := d.getDirentsLocked(ctx, ds)
 	if err != nil {
 		return err
 	}

@@ -234,3 +234,51 @@ func TestOverlayCachesDentries(t *testing.T) {
 		t.Errorf("after release, %d dentries are cached", fs.cachedDentriesLen)
 	}
 }
+
+// Each subdirectory's dirent carries the inode number that stat returns for
+// it, whether it is in the lower layer, the upper or both, and whether or not
+// it was looked up before its parent was read; files' always did.
+func TestOverlayDirentInodesMatchStat(t *testing.T) {
+	o := newTestOverlay(t)
+	o.mkdir(false, "lowerdir")
+	o.mkdir(false, "merged")
+	o.create(false, "lowerfile")
+	o.mkdir(true, "merged/sub")
+	o.mkdir(true, "upperdir")
+	o.create(true, "upperfile")
+	if err := o.stat("lowerdir"); err != nil {
+		t.Fatalf("stat lowerdir: %v", err)
+	}
+	for _, dir := range []string{".", "merged"} {
+		fd, err := o.vfsObj.OpenAt(o.ctx, o.creds, o.pop(o.root, dir), &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECTORY})
+		if err != nil {
+			t.Fatalf("open %s: %v", dir, err)
+		}
+		var dirents []vfs.Dirent
+		err = fd.IterDirents(o.ctx, vfs.IterDirentsCallbackFunc(func(d vfs.Dirent) error {
+			dirents = append(dirents, d)
+			return nil
+		}))
+		fd.DecRef(o.ctx)
+		if err != nil {
+			t.Fatalf("IterDirents %s: %v", dir, err)
+		}
+		checked := 0
+		for _, d := range dirents {
+			if d.Name == ".." {
+				continue
+			}
+			st, err := o.vfsObj.StatAt(o.ctx, o.creds, o.pop(o.root, dir+"/"+d.Name), &vfs.StatOptions{Mask: linux.STATX_INO})
+			if err != nil {
+				t.Fatalf("stat %s/%s: %v", dir, d.Name, err)
+			}
+			if d.Ino != st.Ino {
+				t.Errorf("%s/%s: dirent inode %d, stat inode %d", dir, d.Name, d.Ino, st.Ino)
+			}
+			checked++
+		}
+		if want := map[string]int{".": 6, "merged": 2}[dir]; checked != want {
+			t.Errorf("%s: checked %d entries, want %d", dir, checked, want)
+		}
+	}
+}

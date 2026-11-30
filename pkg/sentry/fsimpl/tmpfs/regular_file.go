@@ -1703,33 +1703,46 @@ func (rf *regularFile) preadDisk(ctx context.Context, dst usermem.IOSequence, of
 	if rem := size - offset; dst.NumBytes() > rem {
 		dst = dst.TakeFirst64(rem)
 	}
-	bounce, buf := getDiskBounceBuffer(dst.NumBytes())
-	defer diskBounceBufferPool.Put(bounce)
+	// The host reads into dst's memory itself: through a bounce buffer, every
+	// byte was copied twice, which cost large reads a third of their speed.
+	// The reader takes no lock of the Sentry's, which dst's MemoryManager may
+	// hold while it calls it; diskIOMu comes before the MemoryManager's
+	// locks here, as in writes, which copy from their source under it.
+	r := diskReader{fd: int32(file.Fd()), offset: offset}
 	for dst.NumBytes() != 0 {
-		want := min(dst.NumBytes(), int64(len(buf)))
-		n, readErr := file.ReadAt(buf[:want], offset+done)
-		if n != 0 {
-			copied, copyErr := dst.TakeFirst64(int64(n)).CopyOut(ctx, buf[:n])
-			done += int64(copied)
-			dst = dst.DropFirst(copied)
-			if copyErr != nil {
-				return done, copyErr, false
+		n, err := dst.CopyOutFrom(ctx, &r)
+		done += n
+		dst = dst.DropFirst64(n)
+		if err != nil {
+			if err == io.EOF {
+				// The object ends before the file's size: a sandbox that
+				// died left the volume a size that its object never reached.
+				if done != 0 {
+					err = nil
+				}
+				return done, err, true
 			}
-			if copied != n {
-				return done, io.ErrShortWrite, false
-			}
-		}
-		if readErr != nil {
-			if readErr == io.EOF && done != 0 {
-				readErr = nil
-			}
-			return done, readErr, true
+			return done, err, false
 		}
 		if n == 0 {
 			return done, io.ErrNoProgress, false
 		}
 	}
 	return done, nil, true
+}
+
+// diskReader reads a TTC volume's host object from offset on, into the blocks
+// it is given: safemem.Reader.
+type diskReader struct {
+	fd     int32
+	offset int64
+}
+
+// ReadToBlocks implements safemem.Reader.ReadToBlocks.
+func (r *diskReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := hostfd.Preadv2(r.fd, dsts, r.offset, 0)
+	r.offset += int64(n)
+	return n, err
 }
 
 // diskIOForRead returns the I/O cache's descriptor, for a read, with diskIOMu

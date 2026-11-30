@@ -602,3 +602,44 @@ func TestProcessDeferredDecRefsClearsSliceForSave(t *testing.T) {
 		t.Fatalf("state.Save(&fs.Filesystem) failed: %v", err)
 	}
 }
+
+// Linux refuses a rename onto "." or ".." with EBUSY before it checks that the
+// mount is writable, so a read-only kernfs mount (a container's /sys) answers
+// EBUSY to that and EROFS to an ordinary rename.
+func TestRenameOntoDotInReadOnlyMount(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+	v := &vfs.VirtualFilesystem{}
+	if err := v.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	v.MustRegisterFilesystemType("testfs", &fsType{rootFn: func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		return fs.newDir(ctx, creds, 0755, map[string]kernfs.Inode{
+			"dir1":  fs.newDir(ctx, creds, 0755, nil),
+			"file1": fs.newFile(ctx, creds, "content"),
+		})
+	}}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	mns, err := v.NewMountNamespace(ctx, creds, "", "testfs", &vfs.MountOptions{ReadOnly: true}, nil)
+	if err != nil {
+		t.Fatalf("Failed to create a read-only testfs root mount: %v", err)
+	}
+	sys := testutil.NewSystem(ctx, t, v, mns)
+	defer sys.Destroy()
+
+	for _, tc := range []struct {
+		dst  string
+		busy bool
+	}{
+		{dst: "dir1/.", busy: true},
+		{dst: "dir1/..", busy: true},
+		{dst: "dir1/file2", busy: false},
+	} {
+		err := sys.VFS.RenameAt(sys.Ctx, sys.Creds, sys.PathOpAtRoot("file1"), sys.PathOpAtRoot(tc.dst), &vfs.RenameOptions{})
+		if tc.busy && !linuxerr.Equals(linuxerr.EBUSY, err) {
+			t.Errorf("RenameAt(file1, %q) = %v, want EBUSY", tc.dst, err)
+		}
+		if !tc.busy && !linuxerr.Equals(linuxerr.EROFS, err) {
+			t.Errorf("RenameAt(file1, %q) = %v, want EROFS", tc.dst, err)
+		}
+	}
+}

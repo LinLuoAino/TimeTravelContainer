@@ -800,6 +800,15 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if mnt != oldParentVD.Mount() {
 		return linuxerr.EXDEV
 	}
+	// As Linux's do_renameat2 does, refuse "." and ".." before checking
+	// whether the mount is writable.
+	newName := rp.Component()
+	if newName == "." || newName == ".." {
+		if noReplace {
+			return linuxerr.EEXIST
+		}
+		return linuxerr.EBUSY
+	}
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return err
 	}
@@ -836,13 +845,6 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	// Can we create the dst dentry?
 	var dst *Dentry
-	newName := rp.Component()
-	if newName == "." || newName == ".." {
-		if noReplace {
-			return linuxerr.EEXIST
-		}
-		return linuxerr.EBUSY
-	}
 	if !fs.NoNegativeDentries && len(newName) > linux.NAME_MAX {
 		return linuxerr.ENAMETOOLONG
 	}

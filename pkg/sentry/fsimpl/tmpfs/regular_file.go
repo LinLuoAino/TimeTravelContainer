@@ -1731,6 +1731,21 @@ func (rf *regularFile) preadDisk(ctx context.Context, dst usermem.IOSequence, of
 	return done, nil, true
 }
 
+// diskWriter writes a TTC volume's host object from offset on, from the blocks
+// it is given: safemem.Writer. A partial write, as on a full disk, returns how
+// much it wrote, and the next its error.
+type diskWriter struct {
+	fd     int32
+	offset int64
+}
+
+// WriteFromBlocks implements safemem.Writer.WriteFromBlocks.
+func (w *diskWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error) {
+	n, err := hostfd.Pwritev2(w.fd, srcs, w.offset, 0)
+	w.offset += int64(n)
+	return n, err
+}
+
 // diskReader reads a TTC volume's host object from offset on, into the blocks
 // it is given: safemem.Reader.
 type diskReader struct {
@@ -1885,40 +1900,64 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			}
 			defer f.diskIOMu.Unlock()
 		}
-		bounce, buf := getDiskBounceBuffer(srclen)
-		defer diskBounceBufferPool.Put(bounce)
 		var done int64
 		// stopErr is what stopped the write before the end of src, such as
-		// a bad address in it.
+		// a bad address in it, or a full disk once part of it was written.
 		var stopErr error
-		for src.NumBytes() != 0 {
-			want := min(src.NumBytes(), int64(len(buf)))
-			n, readErr := src.TakeFirst64(want).CopyIn(ctx, buf[:want])
-			if n != 0 {
-				written, writeErr := file.WriteAt(buf[:n], offset+done)
-				if written > 0 && mapped != nil {
-					if err := coherence.UpdateFile(mapped, uint64(offset+done), buf[:written]); err != nil && writeErr == nil {
-						writeErr = diskVolumeError("update mapped pages", err)
+		if mapped == nil {
+			// The host writes from src's memory itself: through a bounce
+			// buffer, every byte was copied twice. The writer takes no lock
+			// of the Sentry's, which src's MemoryManager may hold while it
+			// calls it; diskIOMu comes before the MemoryManager's locks, as
+			// in reads.
+			w := diskWriter{fd: int32(file.Fd()), offset: offset}
+			for src.NumBytes() != 0 {
+				n, err := src.CopyInTo(ctx, &w)
+				done += n
+				src = src.DropFirst64(n)
+				if err != nil {
+					stopErr = err
+					break
+				}
+				if n == 0 {
+					stopErr = io.ErrNoProgress
+					break
+				}
+			}
+		} else {
+			// The bytes written also go to the platform's copies of the
+			// file's pages (see platform.FileCoherence), from the buffer.
+			bounce, buf := getDiskBounceBuffer(srclen)
+			defer diskBounceBufferPool.Put(bounce)
+			for src.NumBytes() != 0 {
+				want := min(src.NumBytes(), int64(len(buf)))
+				n, readErr := src.TakeFirst64(want).CopyIn(ctx, buf[:want])
+				if n != 0 {
+					written, writeErr := file.WriteAt(buf[:n], offset+done)
+					if written > 0 {
+						if err := coherence.UpdateFile(mapped, uint64(offset+done), buf[:written]); err != nil && writeErr == nil {
+							writeErr = diskVolumeError("update mapped pages", err)
+						}
+					}
+					done += int64(written)
+					src = src.DropFirst(written)
+					if writeErr != nil {
+						stopErr = writeErr
+						break
+					}
+					if written != n {
+						stopErr = io.ErrShortWrite
+						break
 					}
 				}
-				done += int64(written)
-				src = src.DropFirst(written)
-				if writeErr != nil {
-					stopErr = writeErr
+				if readErr != nil {
+					stopErr = readErr
 					break
 				}
-				if written != n {
-					stopErr = io.ErrShortWrite
+				if n == 0 {
+					stopErr = io.ErrNoProgress
 					break
 				}
-			}
-			if readErr != nil {
-				stopErr = readErr
-				break
-			}
-			if n == 0 {
-				stopErr = io.ErrNoProgress
-				break
 			}
 		}
 		if done == 0 {

@@ -994,7 +994,13 @@ func cloneUint64Pointer(value *uint64) *uint64 {
 	return &copy
 }
 
-func buildHostsFile(extraHosts []string) string {
+// buildHostsFile returns a container's /etc/hosts: Docker's, with the
+// container's own host name last, as Docker's bridge network writes it, so
+// that the name resolves (Java's InetAddress.getLocalHost, hostname -i and
+// sudo look it up). On a TTC network it names the guest's address; without
+// one, 127.0.1.1, the loopback address Debian gives a host name that has no
+// address of its own.
+func buildHostsFile(extraHosts []string, hostname, networkMode, guestIP string) string {
 	var result strings.Builder
 	result.WriteString("127.0.0.1\tlocalhost\n")
 	result.WriteString("::1\tlocalhost ip6-localhost ip6-loopback\n")
@@ -1005,6 +1011,23 @@ func buildHostsFile(extraHosts []string) string {
 	for _, entry := range extraHosts {
 		host, address, _ := strings.Cut(entry, ":")
 		fmt.Fprintf(&result, "%s\t%s\n", address, host)
+	}
+	// A name no hosts line can hold is left out (--hostname is not checked).
+	if hostname != "" && !strings.ContainsAny(hostname, " \t\r\n#") {
+		address := "127.0.1.1"
+		if networkMode == "ttc" {
+			address = "10.0.2.15"
+			if guest, err := netip.ParseAddr(guestIP); err == nil {
+				address = guest.String()
+			}
+		}
+		// A dotted name is a fully qualified one; its first label resolves
+		// too.
+		names := hostname
+		if short, _, dotted := strings.Cut(hostname, "."); dotted && short != "" {
+			names += " " + short
+		}
+		fmt.Fprintf(&result, "%s\t%s\n", address, names)
 	}
 	return result.String()
 }
@@ -1109,7 +1132,7 @@ func materializeNetworkFiles(containerDir string, opts SpecOptions, guestIP stri
 		contents    string
 	}{
 		{name: "hostname", destination: "/etc/hostname", contents: hostname + "\n"},
-		{name: "hosts", destination: "/etc/hosts", contents: buildHostsFile(opts.ExtraHosts)},
+		{name: "hosts", destination: "/etc/hosts", contents: buildHostsFile(opts.ExtraHosts, hostname, opts.NetworkMode, guestIP)},
 		{name: "resolv.conf", destination: "/etc/resolv.conf", contents: buildResolvConfForNetwork(hostResolv, opts.DNS, opts.DNSSearch, opts.DNSOptions, opts.NetworkMode, guestIP)},
 	}
 	mounts := make([]HostMount, 0, len(files))

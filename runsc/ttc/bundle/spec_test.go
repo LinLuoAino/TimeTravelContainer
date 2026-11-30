@@ -1577,6 +1577,27 @@ func TestDockerNetworkConfiguration(t *testing.T) {
 	}
 }
 
+func TestHostsFileNamesTheContainer(t *testing.T) {
+	const docker = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::\tip6-localnet\nff00::\tip6-mcastprefix\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n"
+	for _, test := range []struct {
+		hostname, networkMode, guestIP, want string
+	}{
+		{"web", "", "", "127.0.1.1\tweb\n"},
+		{"web", "none", "", "127.0.1.1\tweb\n"},
+		{"web", "host", "", "127.0.1.1\tweb\n"},
+		{"web", "ttc", "", "10.0.2.15\tweb\n"},
+		{"web", "ttc", "192.168.7.20", "192.168.7.20\tweb\n"},
+		{"db.example.test", "none", "", "127.0.1.1\tdb.example.test db\n"},
+		{"", "none", "", ""},
+		{"two words", "none", "", ""},
+		{"a#b", "none", "", ""},
+	} {
+		if got, want := buildHostsFile(nil, test.hostname, test.networkMode, test.guestIP), docker+test.want; got != want {
+			t.Errorf("buildHostsFile(%q, %q, %q)=%q, want %q", test.hostname, test.networkMode, test.guestIP, got, want)
+		}
+	}
+}
+
 func TestNetworkFileMaterialization(t *testing.T) {
 	containerDir := t.TempDir()
 	opts := SpecOptions{
@@ -1593,7 +1614,7 @@ func TestNetworkFileMaterialization(t *testing.T) {
 	}
 	wantFiles := map[string]string{
 		"/etc/hostname":    "custom-host\n",
-		"/etc/hosts":       "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::\tip6-localnet\nff00::\tip6-mcastprefix\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n192.0.2.10\tdb\n2001:db8::10\tv6\n",
+		"/etc/hosts":       "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::\tip6-localnet\nff00::\tip6-mcastprefix\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n192.0.2.10\tdb\n2001:db8::10\tv6\n127.0.1.1\tcustom-host\n",
 		"/etc/resolv.conf": "nameserver 203.0.113.53\nsearch example.test\noptions ndots:2 rotate\n",
 	}
 	for _, mount := range mounts {

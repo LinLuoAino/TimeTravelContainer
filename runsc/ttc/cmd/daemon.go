@@ -345,6 +345,8 @@ type daemonServer struct {
 	sharedReferences      *sharedReferenceService
 	portIngress           *portIngressManager
 	stderr                io.Writer
+	// forkBatches coalesces the fork requests that wait for a family's lock.
+	forkBatches forkBatches
 	// noCPUIDFaulting is set in a cluster whose systrap nodes need no CPUID
 	// faulting; they run systrap without syscall patching.
 	noCPUIDFaulting bool
@@ -8377,6 +8379,16 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		releaseFamilies = release
 		return ok
 	}
+	// A fork on this node, outside a cluster, waits for its family's lock
+	// queued for the batch of the request that holds it.
+	backend.forkBatches = &s.forkBatches
+	if s.clusterCapabilities == nil && s.distributedSource == nil && len(request.Route) == 0 && len(request.PlacementClaims) == 0 {
+		if intent := forkIntentOf(request.Args, backend.clientGone); intent != nil {
+			s.forkBatches.register(intent)
+			defer s.forkBatches.withdraw(intent)
+			backend.forkIntent = intent
+		}
+	}
 	if !lockFamilies() {
 		stdinReader.Close()
 		return
@@ -8534,6 +8546,8 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		mutationBackend.clientGone = backend.clientGone
 		mutationBackend.archiveFile = backend.archiveFile
 		mutationBackend.heldFamilies = families
+		mutationBackend.forkBatches = backend.forkBatches
+		mutationBackend.forkIntent = backend.forkIntent
 		mutationBackend.resolvedFamilies = backend.resolvedFamilies
 		mutationBackend.claimedAuthority = backend.claimedAuthority
 		mutationBackend.makingFamily = backend.makingFamily

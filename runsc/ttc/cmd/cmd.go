@@ -6957,6 +6957,11 @@ type runtimeBackend struct {
 	heldFamilies        []string
 	lockFamily          func(id string) func()
 	lockSharedLifecycle func() func()
+	// forkBatches, in a daemon, coalesces the fork requests of one source
+	// that wait for their family's lock, and forkIntent is this request's,
+	// if it is one: see forkBatches.
+	forkBatches *forkBatches
+	forkIntent  *forkIntent
 	// resolvedFamilies, if not nil, collects the logical families the
 	// request resolves, or creates as run does: those a command that changes
 	// only those families acts on, and the placement reconciliation after it
@@ -14637,6 +14642,18 @@ func (b *runtimeBackend) fork(source selector, destination string, paused bool) 
 }
 
 func (b *runtimeBackend) forkMany(source selector, destinations []string, paused, quarantine bool) ([]Branch, error) {
+	// The fork the request asked for may be forked, or forked already, with
+	// those of other requests of the same source.
+	if intent := b.forkIntent; intent != nil && b.forkBatches != nil && intent.key.paused == paused &&
+		intent.key.quarantine == quarantine && slices.Equal(intent.destinations, destinations) {
+		b.forkIntent = nil
+		return b.forkBatched(intent, source, paused, quarantine)
+	}
+	return b.forkManyNow(source, destinations, paused, quarantine)
+}
+
+// forkManyNow forks source as destinations, in one runtime fork.
+func (b *runtimeBackend) forkManyNow(source selector, destinations []string, paused, quarantine bool) ([]Branch, error) {
 	if len(destinations) == 0 {
 		return nil, errors.New("at least one fork destination is required")
 	}

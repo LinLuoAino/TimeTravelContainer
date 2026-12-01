@@ -28,8 +28,10 @@ import (
 // syncParallelism bounds the fsyncs one durability fence runs at once.
 // Filesystems write concurrently synced files out together and fold their
 // fsyncs into shared journal commits, where one at a time waits for a
-// commit each.
-const syncParallelism = 16
+// commit each. Each commit takes as many as are waiting: 6,000 small files
+// written then synced on ext4 took 1.99 s 16 at a time, 0.52 s 64 at a time,
+// and 0.45 s 256 at a time.
+const syncParallelism = 64
 
 // LocalDataStore stores authoritative standalone whole-file objects. Reflink
 // is opportunistic; correctness always falls back to a complete copy.

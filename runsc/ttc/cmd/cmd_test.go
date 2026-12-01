@@ -9473,3 +9473,39 @@ exit 2
 	}
 	checkDeleted()
 }
+
+// TestAttachedTailRelocks checks that an attached command, which gives its
+// locks up once its process runs, holds none then, and takes its family's
+// back for what it does once the process ends: it did that holding none.
+func TestAttachedTailRelocks(t *testing.T) {
+	var locked []string
+	released := 0
+	b := &runtimeBackend{
+		dataRoot:          t.TempDir(),
+		lifecycleLockHeld: true,
+		heldFamilies:      []string{"web"},
+		lifecycleReady:    func() { released++ },
+		lockFamily: func(id string) func() {
+			locked = append(locked, id)
+			return func() { locked = append(locked, "-"+id) }
+		},
+		lockSharedLifecycle: func() func() { return func() {} },
+	}
+	b.signalLifecycleReady()
+	if released != 1 || b.lifecycleLockHeld || b.heldFamilies != nil {
+		t.Fatalf("after signalLifecycleReady: released %d times, lifecycleLockHeld %v, heldFamilies %v", released, b.lifecycleLockHeld, b.heldFamilies)
+	}
+	unlock := b.relockAfterAttach(selector{container: "web", branch: "main"})
+	if !slices.Equal(locked, []string{"web"}) || !b.lifecycleLockHeld {
+		t.Fatalf("relockAfterAttach took %v, lifecycleLockHeld %v", locked, b.lifecycleLockHeld)
+	}
+	unlock()
+	if !slices.Equal(locked, []string{"web", "-web"}) || b.lifecycleLockHeld {
+		t.Fatalf("after the tail: locks %v, lifecycleLockHeld %v", locked, b.lifecycleLockHeld)
+	}
+	// A command that gave nothing up takes nothing.
+	b.relockAfterAttach(selector{container: "web", branch: "main"})()
+	if len(locked) != 2 {
+		t.Errorf("a second relockAfterAttach took %v", locked[2:])
+	}
+}

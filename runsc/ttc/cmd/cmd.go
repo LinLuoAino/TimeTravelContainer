@@ -6925,6 +6925,9 @@ type runtimeBackend struct {
 	// backend (directBackend) has its own, which the backend's copies share;
 	// another backend has none, and stops no branch.
 	explicitInitStops *atomic.Int32
+	// releasedForAttach is whether signalLifecycleReady released the
+	// request's locks, which relockAfterAttach takes back.
+	releasedForAttach bool
 	// lifecycleReady releases the daemon lifecycle lock after an attached
 	// run/start has finished creating its runtime but before it waits for the
 	// guest. Detached commands release the lock when the command returns.
@@ -7059,7 +7062,26 @@ func (b *runtimeBackend) signalLifecycleReady() {
 	if b.lifecycleReady != nil {
 		b.lifecycleReady()
 		b.lifecycleReady = nil
+		// The request holds no lock now, until relockAfterAttach takes its
+		// family's back. Taken for one it still held, what the request did
+		// once its process ended, recording how it ended and removing a
+		// family run with --rm, ran with none.
+		b.lifecycleLockHeld = false
+		b.heldFamilies = nil
+		b.releasedForAttach = true
 	}
+}
+
+// relockAfterAttach takes back, for what an attached command does once its
+// process ends, the locks of target's family that it gave up once the process
+// ran (see signalLifecycleReady), as background work on the family takes
+// them. It returns what releases them.
+func (b *runtimeBackend) relockAfterAttach(target selector) func() {
+	if !b.releasedForAttach {
+		return func() {}
+	}
+	b.releasedForAttach = false
+	return b.holdFamilyLifecycle(b.familyID(target.container))
 }
 
 func (b *runtimeBackend) registerConsoleClient(target selector) (func(), error) {
@@ -8647,6 +8669,7 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 		}
 	}
 	status, running, err := b.launch(prepared.Container, target, prepared.Container.BundleDir, request.detach, request.interactive)
+	defer b.relockAfterAttach(target)()
 	if err != nil {
 		for _, binding := range ingressBindings {
 			_ = b.portIngress.Unpublish(target, binding)
@@ -8948,6 +8971,7 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (int, 
 	}
 	defer cleanupBundle()
 	status, running, err := b.launch(info, target, bundleDir, detach, interactive)
+	defer b.relockAfterAttach(target)()
 	if err == nil {
 		b.recordLaunchState(target, running, status)
 	}
@@ -9324,6 +9348,7 @@ func (b *runtimeBackend) finishPreservedPeerStart(info ttcbundle.ContainerInfo, 
 		return 0, nil
 	}
 	waitStatus, err := b.attach(attachRequest{target: target, stdin: interactive, stdout: true, stderr: true, detachKeys: defaultDetachKeys})
+	defer b.relockAfterAttach(target)()
 	if errors.Is(err, errDetached) {
 		if info.AutoRemove {
 			return b.applyAutoRemove(target, true, 0, nil)

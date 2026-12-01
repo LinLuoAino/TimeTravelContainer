@@ -3076,6 +3076,15 @@ func (s *Sandbox) CollectFilesystemGarbage() error {
 	return nil
 }
 
+// ReclaimStoppedBranchFilesystem has the sandbox remove filesystem branch
+// branch, of a branch that it no longer runs, from its TTC volumes.
+func (s *Sandbox) ReclaimStoppedBranchFilesystem(branch string) error {
+	if err := s.call(boot.ContMgrReclaimStoppedBranchFilesystem, &boot.FilesystemBranchArgs{FilesystemBranch: branch}, nil); err != nil {
+		return fmt.Errorf("reclaiming TTC filesystem branch %q: %w", branch, err)
+	}
+	return nil
+}
+
 // PublishBranchFilesystemMetadata publishes completed TTC filesystem metadata
 // for manager-side observations such as diff and resource accounting.
 func (s *Sandbox) PublishBranchFilesystemMetadata(id string) error {

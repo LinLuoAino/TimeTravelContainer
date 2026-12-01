@@ -972,6 +972,40 @@ func TestSandboxFamilyDestroyReclaimsReleasedFilesystemBranch(t *testing.T) {
 	}
 }
 
+// A stopped branch's filesystem branch, which no member of the family nor a
+// remote fork's session uses, is reclaimed; the others are refused.
+func TestReclaimStoppedFilesystemRefusesUsedBranches(t *testing.T) {
+	var reclaimed []string
+	family := &SandboxFamily{
+		loaderBranchID: "main",
+		branches: map[string]*sandboxBranch{
+			"main":   {id: "main", state: BranchRunning, filesystemBranch: "main"},
+			"paused": {id: "paused", state: BranchPaused, filesystemBranch: "b-paused"},
+		},
+		distributedSessions: map[string]*distributedForkSession{
+			"session": {filesystemBranch: "b-import", sourceFilesystemBranch: "b-source"},
+		},
+		reclaimFilesystemBranch: func(branch string) error {
+			reclaimed = append(reclaimed, branch)
+			return nil
+		},
+	}
+	for _, used := range []string{"", "main", "b-paused", "b-import", "b-source"} {
+		if err := family.ReclaimStoppedFilesystem(used); err == nil {
+			t.Errorf("ReclaimStoppedFilesystem(%q) of a used filesystem branch succeeded", used)
+		}
+	}
+	if err := family.ReclaimStoppedFilesystem("b-stopped"); err != nil {
+		t.Fatalf("ReclaimStoppedFilesystem of a stopped branch: %v", err)
+	}
+	if len(reclaimed) != 1 || reclaimed[0] != "b-stopped" {
+		t.Fatalf("reclaimed filesystem branches=%q, want [b-stopped]", reclaimed)
+	}
+	if err := (&SandboxFamily{}).ReclaimStoppedFilesystem("b-stopped"); err == nil {
+		t.Fatal("a family that reclaims no filesystem branches reclaimed one")
+	}
+}
+
 func TestDestroyLoaderPrefersLivePeerOverExitedPeer(t *testing.T) {
 	parent, err := testutil.Boot()
 	if err != nil {

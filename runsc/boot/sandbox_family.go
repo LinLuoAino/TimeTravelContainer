@@ -3053,6 +3053,38 @@ func (f *SandboxFamily) reclaimReleasedFilesystem(branch string) error {
 	return nil
 }
 
+// ReclaimStoppedFilesystem removes the persistent filesystem branch of a
+// branch that the family no longer has, a stopped one, as removing a running
+// branch does: in this Sentry's handles on the repositories, whose graphs are
+// loaded, collecting just what only the branch held. ttcd removing it in a
+// handle of its own loaded the whole graph with the graph's lock held, and
+// the family's file operations waited for it: 0.8 s for a rootfs of 200,000
+// files. A filesystem branch that a member of the family or a remote fork's
+// session uses is refused.
+func (f *SandboxFamily) ReclaimStoppedFilesystem(filesystemBranch string) error {
+	if filesystemBranch == "" {
+		return errors.New("missing filesystem branch")
+	}
+	if f.reclaimFilesystemBranch == nil {
+		return errors.New("the family does not reclaim filesystem branches")
+	}
+	f.mu.Lock()
+	for id, b := range f.branches {
+		if b.filesystemBranch == filesystemBranch {
+			f.mu.Unlock()
+			return fmt.Errorf("filesystem branch %q backs branch %q", filesystemBranch, id)
+		}
+	}
+	for id, session := range f.distributedSessions {
+		if session.filesystemBranch == filesystemBranch || session.sourceFilesystemBranch == filesystemBranch {
+			f.mu.Unlock()
+			return fmt.Errorf("filesystem branch %q backs remote fork session %q", filesystemBranch, id)
+		}
+	}
+	f.mu.Unlock()
+	return f.reclaimFilesystemBranch(filesystemBranch)
+}
+
 // Destroy destroys a branch and removes it from the family. If id currently
 // occupies the loader bookkeeping role, that role moves to an established
 // peer first. This role transfer has no guest-visible or lineage semantics.

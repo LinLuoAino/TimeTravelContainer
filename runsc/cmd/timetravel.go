@@ -135,6 +135,7 @@ func (*TimeTravel) Usage() string {
 		"timetravel [flags] <container-id> filesystem-snapshot <branch-id> <volume-id> <child-filesystem-branch>\n" +
 		"timetravel [flags] <container-id> filesystem-publish <branch-id>\n" +
 		"timetravel [flags] <container-id> filesystem-gc\n" +
+		"timetravel [flags] <container-id> filesystem-reclaim <filesystem-branch>\n" +
 		"timetravel [flags] <container-id> rename <branch-id> <new-branch-id>\n" +
 		"timetravel [flags] <container-id> checkpoint <branch-id>\n" +
 		"timetravel [flags] <container-id> dehydrate-export <branch-id>\n" +
@@ -550,6 +551,8 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		err = cont.Sandbox.PublishBranchFilesystemMetadata(f.Arg(2))
 	case "filesystem-gc":
 		err = cont.Sandbox.CollectFilesystemGarbage()
+	case "filesystem-reclaim":
+		err = cont.Sandbox.ReclaimStoppedBranchFilesystem(f.Arg(2))
 	case "quarantine":
 		err = cont.Sandbox.SetBranchQuarantine(f.Arg(2), true)
 	case "unquarantine":

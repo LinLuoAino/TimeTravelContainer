@@ -16095,17 +16095,32 @@ func (b *runtimeBackend) reclaimBranchBacking(info ttcbundle.ContainerInfo, bran
 	if err != nil {
 		return fmt.Errorf("releasing local memory roots: %w", err)
 	}
-	if err := b.containerStore().RemoveBranchFilesystems(info.ID, branch); err != nil {
+	// A branch that the family's running Sentry no longer has, one stopped,
+	// the Sentry removes from its volumes, as it removes a running one: its
+	// handles on them have their graphs loaded, and collect just what only the
+	// branch held. ttcd's own handle loaded a volume's whole graph with the
+	// graph's lock held, and the family's file operations waited meanwhile:
+	// 0.8 s for a rootfs of 200,000 files.
+	live := familyRuntimeLive(info, branch.ID, b.nodeID)
+	var runtimeReclaim func(string) error
+	if live {
+		runtimeReclaim = func(filesystemBranch string) error {
+			_, err := b.command("timetravel", info.ID, "filesystem-reclaim", filesystemBranch)
+			return err
+		}
+	}
+	removedHere, err := b.containerStore().RemoveBranchFilesystemsVia(info.ID, branch, runtimeReclaim)
+	if err != nil {
 		return fmt.Errorf("removing branch filesystems: %w", err)
 	}
 	// ttcd's collection waits while the family's Sentry has the volumes open,
-	// so a family that keeps running kept what only the removed branch held
-	// for good: 256 MiB for each fork of a family that rewrote a 256 MiB file
-	// after forking. The running Sentry collects it instead, once for a
+	// so a family that keeps running kept what only a branch that ttcd removed
+	// held for good: 256 MiB for each fork of a family that rewrote a 256 MiB
+	// file after forking. The running Sentry collects it instead, once for a
 	// command's removals.
-	live := familyRuntimeLive(info, branch.ID, b.nodeID)
+	collect := live && removedHere
 	if b.removals != nil {
-		if live {
+		if collect {
 			if b.removals.collectionsDue == nil {
 				b.removals.collectionsDue = make(map[string]struct{})
 			}
@@ -16114,7 +16129,7 @@ func (b *runtimeBackend) reclaimBranchBacking(info ttcbundle.ContainerInfo, bran
 		b.removals.originsDue = true
 		return nil
 	}
-	if live {
+	if collect {
 		b.collectFilesystemGarbage(info)
 	}
 	if _, err := b.reconcileVolatileSnapshotOrigins(); err != nil {

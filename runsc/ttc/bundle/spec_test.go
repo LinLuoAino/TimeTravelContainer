@@ -4033,6 +4033,142 @@ func TestRemoveBranchFilesystemsReadsBranchPointers(t *testing.T) {
 	}
 }
 
+// removalFixture makes container containerID with a family-private rootfs
+// repository of main and of a fork of it for each of forks, and returns the
+// store, the repository's path, and the branches.
+func removalFixture(t *testing.T, containerID string, forks ...string) (Store, string, map[string]BranchInfo) {
+	t.Helper()
+	shared := t.TempDir()
+	local := t.TempDir()
+	manager, err := ttcvolume.OpenManager(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(local, "containers", containerID, "rootfs-upper")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.CreatePrivate(path, "rootfs-upper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches := map[string]BranchInfo{"main": {ID: "main", FilesystemBranch: ttcvolume.MainBranch, State: "running"}}
+	for _, fork := range forks {
+		scoped := ttcvolume.ScopedBranchID(containerID, fork)
+		if err := repository.Fork(ttcvolume.MainBranch, scoped); err != nil {
+			t.Fatal(err)
+		}
+		branches[fork] = BranchInfo{ID: fork, FilesystemBranch: scoped, State: "exited"}
+	}
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(shared, "containers", containerID, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	encodedRepositories, err := json.Marshal([]specutils.TTCVolumeRepository{{
+		Source: specutils.TTCRootfsUpperSource, Path: path, Branch: ttcvolume.MainBranch,
+		CopyMode: string(ttcvolume.CopyModeFull), Private: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(bundleDir, "config.json"), &specs.Spec{Annotations: map[string]string{
+		specutils.AnnotationTTCVolumeRepositories: string(encodedRepositories),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	info := ContainerInfo{ID: containerID, Name: containerID, BundleDir: bundleDir}
+	for _, branch := range branches {
+		info.Branches = append(info.Branches, branch)
+	}
+	if err := writeCurrentContainerFixture(filepath.Join(shared, "containers", containerID, "container.json"), &info); err != nil {
+		t.Fatal(err)
+	}
+	return Store{Root: shared, ActiveRoot: local}, path, branches
+}
+
+// A stopped branch of a running family goes through the family's Sentry,
+// which removes it in its own handles on the repositories: the daemon then
+// does not open the repository, which loads the whole graph with the graph's
+// lock held. Here the graph is unreadable once the runtime has removed the
+// branch. When the runtime cannot, the daemon removes the branch itself.
+func TestRemoveBranchFilesystemsViaRuntime(t *testing.T) {
+	store, path, branches := removalFixture(t, "via", "stopped", "other")
+	stopped := branches["stopped"]
+	var asked []string
+	runtimeReclaim := func(filesystemBranch string) error {
+		asked = append(asked, filesystemBranch)
+		manager, err := ttcvolume.OpenManager(store.ActiveRoot)
+		if err != nil {
+			return err
+		}
+		repository, err := manager.OpenPrivate(path)
+		if err != nil {
+			return err
+		}
+		removeErr := repository.RemoveBranch(filesystemBranch)
+		if err := errors.Join(removeErr, repository.Close()); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(path, "graph", "graph.head"), []byte("unreadable"), 0600)
+	}
+	removedHere, err := store.RemoveBranchFilesystemsVia("via", stopped, runtimeReclaim)
+	if err != nil {
+		t.Fatalf("removing a stopped branch through the runtime: %v", err)
+	}
+	if removedHere {
+		t.Errorf("the daemon removed the branch itself, after the runtime")
+	}
+	if len(asked) != 1 || asked[0] != stopped.FilesystemBranch {
+		t.Errorf("the runtime was asked to remove %q, want [%q]", asked, stopped.FilesystemBranch)
+	}
+	if _, err := os.Stat(filepath.Join(path, "branches", stopped.FilesystemBranch+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the removed branch's pointer: %v", err)
+	}
+	for _, id := range []string{"main", "other"} {
+		if _, err := os.Stat(filepath.Join(path, "branches", branches[id].FilesystemBranch+".json")); err != nil {
+			t.Errorf("the pointer of %s: %v", id, err)
+		}
+	}
+
+	// A runtime that cannot remove it leaves it to the daemon.
+	store, path, branches = removalFixture(t, "fallback", "stopped", "other")
+	stopped = branches["stopped"]
+	asked = nil
+	failing := func(filesystemBranch string) error {
+		asked = append(asked, filesystemBranch)
+		return errors.New("unknown method")
+	}
+	removedHere, err = store.RemoveBranchFilesystemsVia("fallback", stopped, failing)
+	if err != nil {
+		t.Fatalf("removing a stopped branch the runtime could not: %v", err)
+	}
+	if !removedHere || len(asked) != 1 {
+		t.Errorf("removed here %v after asking the runtime %d times, want true after 1", removedHere, len(asked))
+	}
+	if _, err := os.Stat(filepath.Join(path, "branches", stopped.FilesystemBranch+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the removed branch's pointer: %v", err)
+	}
+
+	// main, and a repository's last pointer, are never the runtime's to remove.
+	store, path, branches = removalFixture(t, "last", "only")
+	asked = nil
+	if _, err := store.RemoveBranchFilesystemsVia("last", branches["main"], failing); err != nil {
+		t.Fatalf("removing main: %v", err)
+	}
+	if _, err := store.RemoveBranchFilesystemsVia("last", branches["only"], failing); err != nil {
+		t.Fatalf("removing the last branch: %v", err)
+	}
+	if len(asked) != 0 {
+		t.Errorf("the runtime was asked to remove %q", asked)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the repository of no branch remains: %v", err)
+	}
+}
+
 func TestRemoveBranchFilesystemsAcceptsAlreadyReclaimedActiveRepository(t *testing.T) {
 	shared := t.TempDir()
 	local := t.TempDir()

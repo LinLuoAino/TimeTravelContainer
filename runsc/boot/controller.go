@@ -152,6 +152,10 @@ const (
 	// TTC volumes reaches any longer.
 	ContMgrCollectFilesystemGarbage = "containerManager.CollectFilesystemGarbage"
 
+	// ContMgrReclaimStoppedBranchFilesystem removes the persistent filesystem
+	// branch of a branch that the family no longer runs.
+	ContMgrReclaimStoppedBranchFilesystem = "containerManager.ReclaimStoppedBranchFilesystem"
+
 	// ContMgrPublishBranchFilesystemMetadata publishes completed branch-local
 	// TTC filesystem mutations for manager-side observation.
 	ContMgrPublishBranchFilesystemMetadata = "containerManager.PublishBranchFilesystemMetadata"
@@ -1303,6 +1307,25 @@ func (cm *containerManager) CollectFilesystemGarbage(_ *struct{}, _ *struct{}) e
 		}
 	}
 	return result
+}
+
+// FilesystemBranchArgs names a persistent filesystem branch.
+type FilesystemBranchArgs struct {
+	// FilesystemBranch is the branch's ID in the family's TTC volumes.
+	FilesystemBranch string
+}
+
+// ReclaimStoppedBranchFilesystem removes the filesystem branch of a branch
+// that the family no longer runs, one stopped, from the family's TTC volumes,
+// and collects what only it held, as removing a running branch does. ttcd
+// asks for it when it removes such a branch while the family runs: its own
+// removal loaded each volume's whole graph with the graph's lock held.
+func (cm *containerManager) ReclaimStoppedBranchFilesystem(args *FilesystemBranchArgs, _ *struct{}) error {
+	syscallsEnd()
+	if args == nil {
+		return errors.New("missing filesystem branch arguments")
+	}
+	return cm.l.family.ReclaimStoppedFilesystem(args.FilesystemBranch)
 }
 
 // PublishBranchFilesystemMetadata makes completed filesystem mutations

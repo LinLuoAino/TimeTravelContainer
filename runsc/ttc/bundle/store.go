@@ -5775,20 +5775,31 @@ func (s Store) RemoveBranchRecord(name, branchID string) error {
 // pointers. A named volume's canonical main pointer belongs to the volume,
 // whereas private rootfs and copied-host repositories belong to the family.
 func (s Store) RemoveBranchFilesystems(name string, branch BranchInfo) error {
+	_, err := s.RemoveBranchFilesystemsVia(name, branch, nil)
+	return err
+}
+
+// RemoveBranchFilesystemsVia is RemoveBranchFilesystems with runtimeReclaim,
+// if not nil, to have the family's running Sentry remove the branch's
+// filesystem branch from all of its repositories first, which its own handles
+// on them do without loading their graphs again. It reports whether it removed
+// the branch from a repository itself: while a runtime has the repository
+// open, only a full collection finds what that freed.
+func (s Store) RemoveBranchFilesystemsVia(name string, branch BranchInfo, runtimeReclaim func(filesystemBranch string) error) (removedHere bool, err error) {
 	info, err := s.LoadContainer(name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	spec, err := s.LoadSpecOf(info)
 	if err != nil {
-		return err
+		return false, err
 	}
 	repositories, err := specutils.TTCVolumeRepositories(spec)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(repositories) == 0 {
-		return nil
+		return false, nil
 	}
 	persistentBranch := branch.FilesystemBranch
 	if persistentBranch == "" {
@@ -5800,8 +5811,9 @@ func (s Store) RemoveBranchFilesystems(name string, branch BranchInfo) error {
 	}
 	manager, err := ttcvolume.OpenManager(s.activeRoot())
 	if err != nil {
-		return err
+		return false, err
 	}
+	runtimeAsked := false
 	seen := make(map[string]struct{}, len(repositories))
 	physicalDistributedRuntime := info.IsDistributedPhysicalRuntime()
 	for _, config := range repositories {
@@ -5827,6 +5839,18 @@ func (s Store) RemoveBranchFilesystems(name string, branch BranchInfo) error {
 		ownedWhole := repositoryCanonicalBranchBelongsToFamily(config) || physicalDistributedRuntime
 		if branches, err := manager.PrivateBranches(path); err == nil {
 			removed := !slices.Contains(branches, repositoryBranch)
+			// The family's running Sentry removes a branch that it no longer
+			// has, one stopped, from all its repositories at once; the last
+			// pointer of a repository goes as below.
+			if !removed && runtimeReclaim != nil && !runtimeAsked && repositoryBranch == persistentBranch && repositoryBranch != ttcvolume.MainBranch && len(branches) > 1 {
+				runtimeAsked = true
+				// Even one that failed may have removed it from some.
+				_ = runtimeReclaim(repositoryBranch)
+				if after, err := manager.PrivateBranches(path); err == nil {
+					branches = after
+					removed = !slices.Contains(branches, repositoryBranch)
+				}
+			}
 			if removed && len(branches) != 0 {
 				// Collection ran with the removal, or a later pass makes it: a
 				// daemon's collection waits while a runtime has the repository.
@@ -5835,7 +5859,7 @@ func (s Store) RemoveBranchFilesystems(name string, branch BranchInfo) error {
 			if ownedWhole && (removed || len(branches) == 1) {
 				// The repository's last branch goes, and the repository with it.
 				if err := manager.RemovePrivate(path); err != nil {
-					return fmt.Errorf("removing final private repository %q: %w", config.Source, err)
+					return removedHere, fmt.Errorf("removing final private repository %q: %w", config.Source, err)
 				}
 				continue
 			}
@@ -5850,12 +5874,15 @@ func (s Store) RemoveBranchFilesystems(name string, branch BranchInfo) error {
 				if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) {
 					continue
 				} else if statErr != nil {
-					return fmt.Errorf("stating repository %q: %w", config.Source, statErr)
+					return removedHere, fmt.Errorf("stating repository %q: %w", config.Source, statErr)
 				}
 			}
-			return fmt.Errorf("opening repository %q: %w", config.Source, err)
+			return removedHere, fmt.Errorf("opening repository %q: %w", config.Source, err)
 		}
 		removeErr := repository.RemoveBranch(repositoryBranch)
+		if removeErr == nil {
+			removedHere = true
+		}
 		if errors.Is(removeErr, fs.ErrNotExist) {
 			removeErr = nil
 		}
@@ -5884,18 +5911,18 @@ func (s Store) RemoveBranchFilesystems(name string, branch BranchInfo) error {
 		}
 		closeErr := repository.Close()
 		if removeErr != nil {
-			return fmt.Errorf("removing branch %q from repository %q: %w", repositoryBranch, config.Source, removeErr)
+			return removedHere, fmt.Errorf("removing branch %q from repository %q: %w", repositoryBranch, config.Source, removeErr)
 		}
 		if closeErr != nil {
-			return fmt.Errorf("closing repository %q: %w", config.Source, closeErr)
+			return removedHere, fmt.Errorf("closing repository %q: %w", config.Source, closeErr)
 		}
 		if removeRepository {
 			if err := manager.RemovePrivate(path); err != nil {
-				return fmt.Errorf("removing final private repository %q: %w", config.Source, err)
+				return removedHere, fmt.Errorf("removing final private repository %q: %w", config.Source, err)
 			}
 		}
 	}
-	return nil
+	return removedHere, nil
 }
 
 // GarbageCollectRepositories reclaims unreachable metadata and data objects

@@ -2649,11 +2649,17 @@ func TestActiveGarbageCollectBoundsDonatedBranchChurn(t *testing.T) {
 		if _, _, err := runtime.WriteAt(childID, ino, []byte("child"), 0); err != nil {
 			t.Fatalf("round %d child WriteAt: %v", round, err)
 		}
+		if err := runtime.PublishMetadata(); err != nil {
+			t.Fatal(err)
+		}
 		child, err := runtime.Inode(childID, ino)
 		if err != nil {
 			t.Fatal(err)
 		}
-		childObject := filepath.Join(path, runtime.objectPath(child.Object))
+		childObject := objectFile(t, path, child.Object)
+		if _, err := os.Stat(childObject); err != nil {
+			t.Fatalf("round %d child object before removal: %v", round, err)
+		}
 		if err := runtime.RemoveBranchAndCollect(childID); err != nil {
 			t.Fatalf("round %d RemoveBranchAndCollect: %v", round, err)
 		}
@@ -2674,6 +2680,18 @@ func TestActiveGarbageCollectBoundsDonatedBranchChurn(t *testing.T) {
 	if metadataEntries > 1 {
 		t.Fatalf("active runtime retained %d historical metadata entries", metadataEntries)
 	}
+}
+
+// objectFile returns the host path of the data object named object in the
+// repository at path: Repository.objectPath names none for a descriptor-backed
+// (runtime) repository.
+func objectFile(t *testing.T, path, object string) string {
+	t.Helper()
+	id, err := ttcsnapshot.ParseObjectID(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(path, "data", "files", fmt.Sprintf("%016x", id.Snapshot), fmt.Sprintf("%02x", byte(id.Ordinal)), object+".data")
 }
 
 func TestActiveGarbageCollectDefersForPeerRuntimeTail(t *testing.T) {

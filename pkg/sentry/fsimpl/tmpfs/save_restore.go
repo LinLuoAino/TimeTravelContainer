@@ -101,6 +101,11 @@ func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions)
 			return fmt.Errorf("flushing TTC volume metadata before live fork: %w", err)
 		}
 		metadataDone := time.Now()
+		if fs.diskVolume != nil {
+			// The seal below makes the objects of the files' I/O caches
+			// immutable: each cache, opened before, is stale.
+			fs.diskIOGeneration.Add(1)
+		}
 		fs.liveForkMu.Lock()
 		var files []*regularFile
 		if fs.diskVolume == nil {

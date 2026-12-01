@@ -139,10 +139,17 @@ type filesystem struct {
 	// that remain reachable through an FD or mapping.
 	liveForkMu    sync.Mutex                `state:"nosave"`
 	liveForkFiles map[*regularFile]struct{} `state:"nosave"`
-	// diskForkFiles is the subset whose runtime-local host descriptors or
-	// mappings have been touched since the last seal. Only these files need
-	// invalidation before the repository advances to a new immutable root.
+	// diskForkFiles is the subset whose runtime-local mappings have been
+	// touched since the last seal. Only these files need invalidation before
+	// the repository advances to a new immutable root; a file's I/O cache
+	// goes stale with diskIOGeneration instead.
 	diskForkFiles map[*regularFile]struct{} `state:"nosave"`
+	// diskIOGeneration counts the live forks that sealed the volume's working
+	// objects. A file's I/O cache opened in an earlier one is stale (see
+	// regularFile.diskIOGeneration): a fork no longer closes each of them,
+	// which it did with the source stopped, 0.9 s after 200,000 files were
+	// written.
+	diskIOGeneration atomicbitops.Uint64 `state:"nosave"`
 	// These maps index runtime-local host caches by immutable repository
 	// object. Remote materialization must not lock every touched file merely to
 	// discover which ones use one object: an unrelated file may be holding

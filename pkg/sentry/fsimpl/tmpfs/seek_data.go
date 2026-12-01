@@ -121,7 +121,7 @@ func (rf *regularFile) hostBlocks() (uint64, bool) {
 	}
 	defer rf.diskIOMu.RUnlock()
 	file := rf.diskIOFile
-	if file == nil || rf.diskIOStale.Load() {
+	if file == nil || !rf.diskIOCurrentLocked() {
 		return 0, false
 	}
 	return hostFileBlocks(file)

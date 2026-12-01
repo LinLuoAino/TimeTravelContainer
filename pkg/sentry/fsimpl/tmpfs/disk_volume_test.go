@@ -822,6 +822,66 @@ func readPage(t *testing.T, tr memmap.Translation, n int) string {
 	return string(buf)
 }
 
+// A live fork seals the objects that files' I/O caches hold without visiting
+// the files: the next write through such a cache copies the object first, and
+// the fork keeps what it sealed.
+func TestDiskVolumeLiveForkStalesIOCaches(t *testing.T) {
+	const contents = "sealed contents"
+	repository, ino := newTestDiskRepository(t, "io-generation-test", contents)
+	file := newTestDiskFile(repository, ttcvolume.MainBranch, ino, len(contents))
+	fs := file.inode.fs
+	defer file.invalidateDiskIO()
+
+	file.mapsMu.Lock()
+	file.diskIOMu.Lock()
+	_, _, err := file.openDiskIOLocked(true, nil)
+	sealed := file.diskIOObject
+	file.diskIOMu.Unlock()
+	file.mapsMu.Unlock()
+	if err != nil {
+		t.Fatalf("opening a writable I/O cache: %v", err)
+	}
+	fs.liveForkMu.Lock()
+	_, visited := fs.diskForkFiles[file]
+	fs.liveForkMu.Unlock()
+	if visited {
+		t.Error("an I/O cache put its file among those that a live fork visits")
+	}
+	// What a live fork's PrepareSave, then its seal, do.
+	fs.diskIOGeneration.Add(1)
+	if err := repository.Fork(ttcvolume.MainBranch, "child"); err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	file.diskIOMu.RLock()
+	current := file.diskIOCurrentLocked()
+	file.diskIOMu.RUnlock()
+	if current {
+		t.Fatal("the I/O cache of a sealed object is current")
+	}
+	file.mapsMu.Lock()
+	file.diskIOMu.Lock()
+	written, cloned, err := file.openDiskIOLocked(true, nil)
+	if err == nil {
+		_, err = written.WriteAt([]byte("PARENT"), 0)
+	}
+	copied := file.diskIOObject
+	file.diskIOMu.Unlock()
+	file.mapsMu.Unlock()
+	if err != nil {
+		t.Fatalf("writing after the fork: %v", err)
+	}
+	if !cloned || copied == sealed {
+		t.Fatalf("a write after the fork used object %q (copied %t); the sealed one is %q", copied, cloned, sealed)
+	}
+	buf := make([]byte, len(contents))
+	if _, err := repository.ReadAt("child", ino, buf, 0); err != nil {
+		t.Fatalf("reading the fork's file: %v", err)
+	}
+	if string(buf) != contents {
+		t.Fatalf("the fork reads %q, want %q", buf, contents)
+	}
+}
+
 func TestLiveForkSharesSealedDiskMappings(t *testing.T) {
 	const contents = "sealed contents"
 	repository, ino := newTestDiskRepository(t, "shared-mapping-test", contents)

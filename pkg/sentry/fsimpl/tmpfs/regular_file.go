@@ -150,6 +150,10 @@ type regularFile struct {
 	diskIOFile     *os.File     `state:"nosave"`
 	diskIOObject   string       `state:"nosave"`
 	diskIOWritable bool         `state:"nosave"`
+	// diskIOGeneration is the filesystem's diskIOGeneration when diskIOFile
+	// was opened: the descriptor is stale once a live fork has sealed the
+	// object since, and a write must copy the object first.
+	diskIOGeneration uint64 `state:"nosave"`
 
 	// diskIOEntry registers diskIOFile with the Sentry's budget of host
 	// file descriptors, which closes it when the Sentry nears its limit and
@@ -545,7 +549,8 @@ func (rf *regularFile) resetDiskMapLocked(opts memmap.InvalidateOpts) {
 // Preconditions: rf.diskIOMu is locked. If writable is true, rf.mapsMu must
 // precede diskIOMu and remain locked until onCoW returns.
 func (rf *regularFile) openDiskIOLocked(writable bool, onCoW func()) (*os.File, bool, error) {
-	if rf.diskIOStale.Swap(false) {
+	generation := rf.inode.fs.diskIOGeneration.Load()
+	if rf.diskIOStale.Swap(false) || rf.diskIOGeneration != generation {
 		rf.invalidateDiskIOLocked()
 	}
 	if rf.diskIOFile != nil && (!writable || rf.diskIOWritable) {
@@ -564,9 +569,20 @@ func (rf *regularFile) openDiskIOLocked(writable bool, onCoW func()) (*os.File, 
 	rf.diskIOFile = file
 	rf.setDiskIOObjectLocked(meta.Object)
 	rf.diskIOWritable = writable
-	rf.inode.fs.markDiskForkFile(rf)
+	// A live fork that seals the object makes the descriptor stale by the
+	// generation, without visiting the file.
+	rf.diskIOGeneration = generation
 	fdbudget.Opened(&rf.diskIOEntry, rf, int(file.Fd()))
 	return file, cloned, nil
+}
+
+// diskIOCurrentLocked reports whether the I/O cache's descriptor, if open, is
+// of the object that the file has, for its branch: no copy of the object, and
+// no live fork's seal, has made it stale since it was opened.
+//
+// Preconditions: rf.diskIOMu is locked for reading at least.
+func (rf *regularFile) diskIOCurrentLocked() bool {
+	return !rf.diskIOStale.Load() && rf.diskIOGeneration == rf.inode.fs.diskIOGeneration.Load()
 }
 
 // Preconditions: rf.diskIOMu is locked.
@@ -1768,7 +1784,7 @@ func (r *diskReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 // that four threads reading a file at random read as fast as one.
 func (rf *regularFile) diskIOForRead() (*os.File, func(), error) {
 	rf.diskIOMu.RLock()
-	if file := rf.diskIOFile; file != nil && !rf.diskIOStale.Load() {
+	if file := rf.diskIOFile; file != nil && rf.diskIOCurrentLocked() {
 		rf.diskIOEntry.Used()
 		return file, rf.diskIOMu.RUnlock, nil
 	}
@@ -1864,7 +1880,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		// A platform that maps copies of the file's pages updates them below,
 		// with diskIOMu held exclusively.
 		f.diskIOMu.RLock()
-		if coherence == nil && f.diskIOFile != nil && f.diskIOWritable && !f.diskIOStale.Load() {
+		if coherence == nil && f.diskIOFile != nil && f.diskIOWritable && f.diskIOCurrentLocked() {
 			f.diskIOEntry.Used()
 			file = f.diskIOFile
 			defer f.diskIOMu.RUnlock()

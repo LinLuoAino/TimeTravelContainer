@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 	"gvisor.dev/gvisor/runsc/ttc/protocol"
@@ -6857,6 +6858,11 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 	}
 	defer listener.Close()
 	defer os.Remove(socket)
+	// The gofers' shared empty network namespace stays bind-mounted in the
+	// runtime root once they exit: it goes with the daemon, which stops only
+	// once no branch runs. Each daemon that isolated its sandboxes left one
+	// mounted, and its namespace with it.
+	defer specutils.UnmountNullNetNS(root)
 	if err := secureDaemonSocket(socket, access); err != nil {
 		return fmt.Errorf("securing daemon socket: %w", err)
 	}

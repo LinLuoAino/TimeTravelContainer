@@ -6960,6 +6960,10 @@ type runtimeBackend struct {
 	heldFamilies        []string
 	lockFamily          func(id string) func()
 	lockSharedLifecycle func() func()
+	// familyBranches are, by family ID, the branches of a family whose lock
+	// the request holds shared, with theirs, rather than alone: see
+	// familyLock.
+	familyBranches map[string][]string
 	// making are, by runtime, the branches the request is making in it,
 	// which its own releases of the runtime must not wait for: see
 	// beginMaking.
@@ -7068,6 +7072,7 @@ func (b *runtimeBackend) signalLifecycleReady() {
 		// family run with --rm, ran with none.
 		b.lifecycleLockHeld = false
 		b.heldFamilies = nil
+		b.familyBranches = nil
 		b.releasedForAttach = true
 	}
 }

@@ -62,7 +62,7 @@ func TestLongOperationWorksWithoutTheLifecycleLock(t *testing.T) {
 		if waited, err := owner.waitBusy(info.ID); waited || err != nil {
 			t.Errorf("the owner waited for its own family: %v", err)
 		}
-		if op, busy := server.operations.target([]string{"rm", "-f", "big"}); !busy || op.name != "big" {
+		if op, busy := server.operations.target([]string{"rm", "-f", "big"}, nil); !busy || op.name != "big" {
 			t.Errorf("rm -f big was not recognized as a command on the busy family")
 		}
 		return nil
@@ -391,7 +391,7 @@ func TestOnlyAKillGoesThroughAStop(t *testing.T) {
 		{[]string{"stop", "stopping@main"}, true},
 		{[]string{"kill", "dehydrating@main"}, true},
 	} {
-		if _, busy := operations.target(test.args); busy != test.busy {
+		if _, busy := operations.target(test.args, nil); busy != test.busy {
 			t.Errorf("target(%q) busy=%t, want %t", test.args, busy, test.busy)
 		}
 	}

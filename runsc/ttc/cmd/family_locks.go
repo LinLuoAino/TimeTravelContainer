@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
+
+	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 )
 
 // A standalone daemon runs commands on different families at once. Each
@@ -88,6 +91,113 @@ func (s *daemonServer) requestFamilies(backend *runtimeBackend, args []string, c
 	return ids, len(ids) == 1 && familyScopedCommands[daemonCommandName(args)]
 }
 
+// branchCommands change only the branches they name of one family, and
+// nothing that its branches share: they take the family's lock shared, with
+// the locks of those branches (see familyLock).
+var branchCommands = map[string]bool{
+	"pause": true, "resume": true, "unpause": true, "kill": true,
+	"quarantine": true, "unquarantine": true, "cp": true,
+}
+
+// requestBranches returns, for a command of branchCommands, or a fork, that
+// changes only branches it names of families[0], the one family it names,
+// those branches, by the family's ID: their locks are what it takes with its
+// family's, shared, on a standalone daemon. For every other command, which
+// takes the lock of each family it names alone, it returns nil.
+func (s *daemonServer) requestBranches(backend *runtimeBackend, args []string, families []string, shared bool) map[string][]string {
+	if len(families) != 1 || !shared {
+		return nil
+	}
+	if s.distributedSource != nil || s.clusterCapabilities != nil {
+		// A cluster node's command reconciles its family's placements
+		// after it, which commands on the family's other branches would
+		// do beside it.
+		return nil
+	}
+	var branches []string
+	switch name := daemonCommandName(args); {
+	case name == "fork":
+		// The source, and the branches it makes, whose names no other
+		// command takes meanwhile.
+		intent := forkIntentOf(args, nil)
+		if intent == nil {
+			return nil
+		}
+		source, err := parseSelector(intent.key.source)
+		if err != nil {
+			return nil
+		}
+		branches = append([]string{source.branch}, intent.destinations...)
+	case branchCommands[name]:
+		branches = commandBranchSelectors(args)
+	}
+	if len(branches) == 0 {
+		return nil
+	}
+	slices.Sort(branches)
+	return map[string][]string{families[0]: slices.Compact(branches)}
+}
+
+// branchesLive reports whether the branches that the command in args works on
+// of the family with this ID, whose lock it holds shared with theirs, are
+// running or paused: a fork's source, and every other command's branches.
+func (s *daemonServer) branchesLive(backend *runtimeBackend, args []string, id string) bool {
+	var branches []string
+	if daemonCommandName(args) == "fork" {
+		intent := forkIntentOf(args, nil)
+		if intent == nil {
+			return false
+		}
+		source, err := parseSelector(intent.key.source)
+		if err != nil {
+			return false
+		}
+		branches = []string{source.branch}
+	} else {
+		branches = commandBranchSelectors(args)
+	}
+	info, err := backend.containerStore().LoadContainer(id)
+	if err != nil {
+		return false
+	}
+	for _, name := range branches {
+		live := slices.ContainsFunc(info.Branches, func(branch ttcbundle.BranchInfo) bool {
+			return branch.ID == name && (branch.State == "running" || branch.State == "paused")
+		})
+		if !live {
+			return false
+		}
+	}
+	return true
+}
+
+// commandBranchSelectors returns the branches that args, a command's, name as
+// FAMILY@BRANCH, or FAMILY@BRANCH:PATH, or nil if one has no branch.
+func commandBranchSelectors(args []string) []string {
+	if len(args) != 0 && args[0] == "container" {
+		args = args[1:]
+	}
+	var branches []string
+	for _, arg := range args[1:] {
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		at := strings.Index(arg, "@")
+		if at <= 0 {
+			continue
+		}
+		branch := arg[at+1:]
+		if colon := strings.Index(branch, ":"); colon >= 0 {
+			branch = branch[:colon]
+		}
+		if branch == "" {
+			return nil
+		}
+		branches = append(branches, branch)
+	}
+	return branches
+}
+
 // daemonCommandMakesFamily reports whether args make a family, as run and
 // create do.
 func daemonCommandMakesFamily(args []string) bool {
@@ -164,15 +274,13 @@ func (m *familyMaking) claim(b *runtimeBackend, id string) error {
 		return nil
 	}
 	lock := m.server.familyLock(m.dataRoot, id)
-	select {
-	case lock <- struct{}{}:
-	default:
+	if !lock.tryLock() {
 		return fmt.Errorf("the lock of family %s, being made, is held", id)
 	}
 	// The request releases its locks once its family runs, if it attaches
 	// to it, and again once it is done.
 	var once sync.Once
-	m.holding(func() { once.Do(func() { <-lock }) })
+	m.holding(func() { once.Do(func() { lock.unlock(nil) }) })
 	b.heldFamilies = append(append([]string(nil), b.heldFamilies...), id)
 	return nil
 }
@@ -214,42 +322,45 @@ func (s *daemonServer) lockDataRootShared(dataRoot string) func() {
 	return lock.RUnlock
 }
 
-// familyLock returns the lock of the family with this ID: a channel that
-// holds a value while the lock is held, so that taking it can be given up.
-func (s *daemonServer) familyLock(dataRoot, id string) chan struct{} {
+// familyLock returns the lock of the family with this ID.
+func (s *daemonServer) familyLock(dataRoot, id string) *familyLock {
 	key := dataRootKey(dataRoot) + "\x00" + id
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
 	if s.familyLocks == nil {
-		s.familyLocks = make(map[string]chan struct{})
+		s.familyLocks = make(map[string]*familyLock)
 	}
 	lock := s.familyLocks[key]
 	if lock == nil {
-		lock = make(chan struct{}, 1)
+		lock = newFamilyLock()
 		s.familyLocks[key] = lock
 	}
 	return lock
 }
 
 // lockFamilies takes the locks of the families with these IDs, in order,
-// unless gone is closed first. It returns what releases them.
-func (s *daemonServer) lockFamilies(dataRoot string, ids []string, gone <-chan struct{}) (func(), bool) {
-	var held []chan struct{}
+// unless gone is closed first: alone, but for a family that branches names
+// branches of, whose lock it takes shared with theirs. It returns what
+// releases them.
+func (s *daemonServer) lockFamilies(dataRoot string, ids []string, branches map[string][]string, gone <-chan struct{}) (func(), bool) {
+	type held struct {
+		lock     *familyLock
+		branches []string
+	}
+	var locks []held
 	release := func() {
-		for i := len(held) - 1; i >= 0; i-- {
-			<-held[i]
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].lock.unlock(locks[i].branches)
 		}
-		held = nil
+		locks = nil
 	}
 	for _, id := range ids {
 		lock := s.familyLock(dataRoot, id)
-		select {
-		case lock <- struct{}{}:
-			held = append(held, lock)
-		case <-gone:
+		if !lock.lock(branches[id], gone) {
 			release()
 			return func() {}, false
 		}
+		locks = append(locks, held{lock, branches[id]})
 	}
 	var once sync.Once
 	return func() { once.Do(release) }, true
@@ -262,7 +373,7 @@ func (s *daemonServer) configureFamilyLocks(backend *runtimeBackend) {
 		return
 	}
 	backend.lockFamily = func(id string) func() {
-		release, _ := s.lockFamilies(backend.dataRoot, []string{id}, nil)
+		release, _ := s.lockFamilies(backend.dataRoot, []string{id}, nil, nil)
 		return release
 	}
 	backend.lockSharedLifecycle = func() func() { return s.lockDataRootShared(backend.dataRoot) }

@@ -372,7 +372,7 @@ type daemonServer struct {
 
 	mutationMu    sync.Mutex
 	mutationLocks map[string]*sync.RWMutex
-	familyLocks   map[string]chan struct{}
+	familyLocks   map[string]*familyLock
 	// namesTaken has, by data root, the names of the families being made
 	// beside other commands: see familyMaking.
 	namesTaken    map[string]struct{}
@@ -8368,9 +8368,11 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 	// lifecycle lock, shared by a command that changes only its family,
 	// after them.
 	var families []string
+	var familyBranches map[string][]string
 	shared := false
 	if !listing {
 		families, shared = s.requestFamilies(backend, request.Args, request.PlacementClaims)
+		familyBranches = s.requestBranches(backend, request.Args, families, shared)
 	}
 	lockLifecycle := func() func() { return s.lockDataRoot(opts.dataRoot) }
 	if shared {
@@ -8381,7 +8383,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		if len(families) == 0 {
 			return true
 		}
-		release, ok := s.lockFamilies(opts.dataRoot, families, terminalInput.clientGone())
+		release, ok := s.lockFamilies(opts.dataRoot, families, familyBranches, terminalInput.clientGone())
 		releaseFamilies = release
 		return ok
 	}
@@ -8399,7 +8401,20 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		stdinReader.Close()
 		return
 	}
+	if familyBranches != nil && !s.branchesLive(backend, request.Args, families[0]) {
+		// What the command does to a branch that is not running or paused,
+		// such as a fork of a dehydrated one, which restores it, changes
+		// what the family's branches share: it takes the family's lock
+		// alone.
+		releaseFamilies()
+		familyBranches = nil
+		if !lockFamilies() {
+			stdinReader.Close()
+			return
+		}
+	}
 	backend.heldFamilies = families
+	backend.familyBranches = familyBranches
 	backend.resolvedFamilies = &familySet{}
 	if listing {
 		// A listing neither waits for the lifecycle lock, which a mutation
@@ -8475,7 +8490,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 	// waits, without the lock, for it to finish, as it waited for the lock,
 	// unless its client leaves; a node command waits for every one.
 	for {
-		operation, busy := s.operations.target(request.Args)
+		operation, busy := s.operations.target(request.Args, familyBranches)
 		if !busy {
 			operation, busy = s.claimedRuntimeOperation(backend, request)
 		}
@@ -8486,7 +8501,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		unlock()
 		idle := true
 		if busy {
-			idle = s.operations.waitIdleUnless(operation.id, terminalInput.clientGone())
+			idle = s.operations.waitConflictsUnless(operation.id, familyBranches[operation.id], terminalInput.clientGone())
 		} else {
 			s.operations.waitAllIdle()
 		}
@@ -8552,6 +8567,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		mutationBackend.clientGone = backend.clientGone
 		mutationBackend.archiveFile = backend.archiveFile
 		mutationBackend.heldFamilies = families
+		mutationBackend.familyBranches = familyBranches
 		mutationBackend.forkBatches = backend.forkBatches
 		mutationBackend.forkIntent = backend.forkIntent
 		mutationBackend.resolvedFamilies = backend.resolvedFamilies

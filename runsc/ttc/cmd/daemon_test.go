@@ -3776,11 +3776,9 @@ func TestFamilyMakingReservesItsNameAndClaimsItsLock(t *testing.T) {
 	if !slices.Contains(b.heldFamilies, "id-1") || len(released) != 1 {
 		t.Errorf("claim held %v, released %v", b.heldFamilies, released)
 	}
-	lock := server.familyLock(root, "id-1")
-	select {
-	case lock <- struct{}{}:
-		<-lock
-	default:
+	if lock := server.familyLock(root, "id-1"); lock.tryLock() {
+		lock.unlock(nil)
+	} else {
 		t.Error("the claimed family's lock was not given back")
 	}
 	if exclusive != 0 {

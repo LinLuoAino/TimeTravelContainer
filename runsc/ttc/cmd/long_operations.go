@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 )
@@ -97,6 +98,19 @@ type familyOperation struct {
 	name    string
 	started time.Time
 	owner   *runtimeBackend
+	// confined is whether the operation works on its branch alone, under the
+	// branch's lock and its family's, shared (see familyLock): commands and
+	// operations on the family's other branches go on beside it. A copy into
+	// one branch of a family kept every command on its other branches
+	// waiting, and a copy into another refused.
+	confined bool
+}
+
+// conflicts reports whether op keeps a command, or another operation, on
+// branches of its family, or, if branches is nil, on the family as a whole,
+// waiting.
+func (op *familyOperation) conflicts(branches []string) bool {
+	return !op.confined || branches == nil || slices.Contains(branches, op.branch)
 }
 
 // refusal is the error for a second long operation on the family.
@@ -112,7 +126,9 @@ func (op familyOperation) refusal() error {
 type familyOperations struct {
 	mu    sync.Mutex
 	ended *sync.Cond
-	byID  map[string]*familyOperation
+	// byID are the operations working on each family, by its ID: one, or
+	// confined operations on different branches.
+	byID map[string][]*familyOperation
 	// making counts, by runtime and branch, the runtime branches a command
 	// is making that the authority has no placement for yet: a fork's new branches
 	// until their placements are registered, and a checkpoint's hidden
@@ -244,40 +260,80 @@ func (o *familyOperations) beingMade(runtime, branch string) bool {
 func (o *familyOperations) begin(op *familyOperation) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if current, ok := o.byID[op.id]; ok {
-		return current.refusal()
+	var branches []string
+	if op.confined {
+		branches = []string{op.branch}
+	}
+	for _, current := range o.byID[op.id] {
+		if current.conflicts(branches) {
+			return current.refusal()
+		}
 	}
 	if o.byID == nil {
-		o.byID = make(map[string]*familyOperation)
+		o.byID = make(map[string][]*familyOperation)
 	}
-	o.byID[op.id] = op
+	o.byID[op.id] = append(o.byID[op.id], op)
 	return nil
 }
 
 func (o *familyOperations) end(op *familyOperation) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.byID[op.id] == op {
+	ops := slices.DeleteFunc(o.byID[op.id], func(current *familyOperation) bool { return current == op })
+	if len(ops) == 0 {
 		delete(o.byID, op.id)
+	} else {
+		o.byID[op.id] = ops
 	}
 	if o.ended != nil {
 		o.ended.Broadcast()
 	}
 }
 
-// lookup finds the operation working on the family with this ID or name.
+// lookup finds an operation working on the family with this ID or name.
 func (o *familyOperations) lookup(idOrName string) (familyOperation, bool) {
+	return o.conflicting(idOrName, nil)
+}
+
+// conflicting finds an operation working on the family with this ID or name
+// that keeps a command on branches of it, or, if branches is nil, on the
+// family as a whole, waiting.
+func (o *familyOperations) conflicting(idOrName string, branches []string) (familyOperation, bool) {
 	if o == nil || idOrName == "" {
 		return familyOperation{}, false
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for _, op := range o.byID {
-		if op.id == idOrName || op.name == idOrName {
-			return *op, true
+	for _, ops := range o.byID {
+		for _, op := range ops {
+			if (op.id == idOrName || op.name == idOrName) && op.conflicts(branches) {
+				return *op, true
+			}
 		}
 	}
 	return familyOperation{}, false
+}
+
+// all returns the operations working on the family with this ID.
+func (o *familyOperations) all(id string) []familyOperation {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	ops := make([]familyOperation, 0, len(o.byID[id]))
+	for _, op := range o.byID[id] {
+		ops = append(ops, *op)
+	}
+	return ops
+}
+
+// conflictsLocked reports whether an operation working on the family with
+// this ID keeps a command on branches of it waiting, as conflicting.
+//
+// Preconditions: o.mu is locked.
+func (o *familyOperations) conflictsLocked(id string, branches []string) bool {
+	return slices.ContainsFunc(o.byID[id], func(op *familyOperation) bool { return op.conflicts(branches) })
 }
 
 // any reports whether any long operation is in progress.
@@ -305,6 +361,12 @@ func (o *familyOperations) waitIdle(id string) {
 // waitIdleUnless is waitIdle, except that it also returns when canceled is
 // closed. It reports whether the family became idle.
 func (o *familyOperations) waitIdleUnless(id string, canceled <-chan struct{}) bool {
+	return o.waitConflictsUnless(id, nil, canceled)
+}
+
+// waitConflictsUnless is waitIdleUnless for a command on branches of the
+// family, which waits only for the operations that conflict with it.
+func (o *familyOperations) waitConflictsUnless(id string, branches []string, canceled <-chan struct{}) bool {
 	if canceled != nil {
 		stop := make(chan struct{})
 		defer close(stop)
@@ -325,7 +387,7 @@ func (o *familyOperations) waitIdleUnless(id string, canceled <-chan struct{}) b
 	if o.ended == nil {
 		o.ended = sync.NewCond(&o.mu)
 	}
-	for o.byID[id] != nil {
+	for o.conflictsLocked(id, branches) {
 		select {
 		case <-canceled:
 			return false
@@ -349,15 +411,31 @@ func (o *familyOperations) waitAllIdle() {
 }
 
 // target returns an operation working on a family that the command in args
-// names as one it would change, unless the operation admits the command.
-func (o *familyOperations) target(args []string) (familyOperation, bool) {
+// names as one it would change, unless the operation admits the command, or
+// works on other branches than branches holds, by family ID, of a family the
+// command works on branches of.
+func (o *familyOperations) target(args []string, branches map[string][]string) (familyOperation, bool) {
 	if !o.any() {
 		return familyOperation{}, false
 	}
 	command := daemonCommandName(args)
 	for _, name := range daemonCommandFamilyTargets(args) {
-		if op, ok := o.lookup(name); ok && !op.admits(command) {
-			return op, true
+		o.mu.Lock()
+		var found *familyOperation
+		for _, ops := range o.byID {
+			for _, op := range ops {
+				if (op.id == name || op.name == name) && op.conflicts(branches[op.id]) && !op.admits(command) {
+					found = op
+					break
+				}
+			}
+			if found != nil {
+				break
+			}
+		}
+		o.mu.Unlock()
+		if found != nil {
+			return *found, true
 		}
 	}
 	return familyOperation{}, false
@@ -476,7 +554,8 @@ func (b *runtimeBackend) releaseLifecycleLock(info ttcbundle.ContainerInfo, op l
 	if b.suspendLifecycle == nil || !b.lifecycleLockHeld {
 		return func() {}, nil
 	}
-	resume, err := b.suspendLifecycle(&familyOperation{longOperation: op, id: info.ID, name: info.Name, started: time.Now(), owner: b})
+	confined := op.branch != "" && slices.Contains(b.familyBranches[info.ID], op.branch)
+	resume, err := b.suspendLifecycle(&familyOperation{longOperation: op, id: info.ID, name: info.Name, started: time.Now(), owner: b, confined: confined})
 	if err != nil {
 		return nil, err
 	}
@@ -512,8 +591,9 @@ func withoutLifecycleLock(b backend, target selector, op longOperation, work fun
 // waited, in which case the family may have changed or gone meanwhile.
 func (b *runtimeBackend) waitBusy(id string) (bool, error) {
 	waited := false
+	branches := b.familyBranches[id]
 	for {
-		op, ok := b.operations.lookup(id)
+		op, ok := b.operations.conflicting(id, branches)
 		if !ok || op.owner == b || !(b.mutating && !op.admits(b.commandName) || op.state == "removing") {
 			return waited, nil
 		}
@@ -525,7 +605,7 @@ func (b *runtimeBackend) waitBusy(id string) (bool, error) {
 		if b.lifecycleLockHeld {
 			b.lifecycleHold.unlock()
 		}
-		idle := b.operations.waitIdleUnless(id, b.clientGone)
+		idle := b.operations.waitConflictsUnless(id, branches, b.clientGone)
 		if b.lifecycleLockHeld {
 			b.lifecycleHold.relock()
 		}
@@ -565,6 +645,7 @@ func (b *runtimeBackend) forBackground() *runtimeBackend {
 	background.suspendLifecycle = nil
 	background.lifecycleHold = nil
 	background.heldFamilies = nil
+	background.familyBranches = nil
 	background.making = nil
 	background.mutating = false
 	background.commandName = ""
@@ -602,6 +683,12 @@ func (b *runtimeBackend) holdFamilyLock(id string) func() {
 	if !slices.Contains(b.heldFamilies, id) {
 		releaseFamily = b.lockFamily(id)
 		b.heldFamilies = append(append([]string(nil), b.heldFamilies...), id)
+	} else if b.familyBranches[id] != nil {
+		// Work on the whole family by a request that holds the family's
+		// lock shared, which it cannot take alone too. No request of
+		// branchCommands does this; were one to, it should take the lock
+		// alone.
+		log.Warningf("Work on family %s as a whole by a request holding the locks of its branches %v alone", id, b.familyBranches[id])
 	}
 	hold := &lifecycleHold{acquire: b.lockSharedLifecycle, release: b.lockSharedLifecycle()}
 	held, suspend, previousHold := b.lifecycleLockHeld, b.suspendLifecycle, b.lifecycleHold
@@ -734,21 +821,23 @@ func (b *runtimeBackend) showLongOperations(families []Family) {
 		return
 	}
 	for i := range families {
-		op, ok := b.operations.lookup(families[i].ID)
-		if !ok {
+		ops := b.operations.all(families[i].ID)
+		if len(ops) == 0 {
 			continue
 		}
-		branches := families[i].Branches[:0]
-		for _, branch := range families[i].Branches {
-			if op.hidden != "" && branch.ID == op.hidden {
-				continue
+		for _, op := range ops {
+			branches := families[i].Branches[:0]
+			for _, branch := range families[i].Branches {
+				if op.hidden != "" && branch.ID == op.hidden {
+					continue
+				}
+				if op.shown && (op.branch == "" || branch.ID == op.branch) {
+					branch.State = op.state
+				}
+				branches = append(branches, branch)
 			}
-			if op.shown && (op.branch == "" || branch.ID == op.branch) {
-				branch.State = op.state
-			}
-			branches = append(branches, branch)
+			families[i].Branches = branches
 		}
-		families[i].Branches = branches
 		families[i].State = familyStateFromBranches(families[i].Branches)
 	}
 }

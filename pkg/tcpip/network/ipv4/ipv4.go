@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package ipv4 contains the implementation of the ipv4 network protocol.
 package ipv4
 
@@ -1682,10 +1685,12 @@ type protocol struct {
 	// uint8 portion of it is meaningful.
 	defaultTTL atomicbitops.Uint32
 
+	// ids, hashIV and idTS chose IDs before IPv4 IDs became random (see
+	// endpoint.getID). They stay for what earlier builds saved, empty: a
+	// live fork copied the 2048 IDs one by one, for nothing.
 	ids    []atomicbitops.Uint32
 	hashIV uint32
-	// idTS is the unix timestamp in milliseconds 'ids' was last accessed.
-	idTS atomicbitops.Int64
+	idTS   atomicbitops.Int64
 
 	fragmentation *fragmentation.Fragmentation
 
@@ -1711,6 +1716,8 @@ func (p *protocol) afterLoad(context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.eps = make(map[tcpip.NICID]*endpoint)
+	// What an earlier build saved of the unused IDs.
+	p.ids = nil
 }
 
 // Number returns the ipv4 protocol number.
@@ -2106,20 +2113,9 @@ type Options struct {
 
 // NewProtocolWithOptions returns an IPv4 network protocol.
 func NewProtocolWithOptions(opts Options) stack.NetworkProtocolFactory {
-	ids := make([]atomicbitops.Uint32, buckets)
-
-	// Randomly initialize hashIV and the ids.
-	r := hash.RandN32(1 + buckets)
-	for i := range ids {
-		ids[i] = atomicbitops.FromUint32(r[i])
-	}
-	hashIV := r[buckets]
-
 	return func(s *stack.Stack) stack.NetworkProtocol {
 		p := &protocol{
 			stack:      s,
-			ids:        ids,
-			hashIV:     hashIV,
 			defaultTTL: atomicbitops.FromUint32(DefaultTTL),
 			options:    opts,
 		}

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build linux
 // +build linux
 
@@ -46,9 +49,12 @@ type notifier struct {
 	// notifications.
 	epFD int
 
-	// pauseMu synchronizes notifications with save/restore.
-	// It precedes mu in lock order.
-	pauseMu sync.Mutex
+	// pauseMu synchronizes notifications with save/restore. A pause holds it
+	// for reading, so that the saves of different Kernels in one Sentry,
+	// such as the forks of different branches, overlap; notifications hold
+	// it for writing, and wait for every pause to end. It precedes mu in
+	// lock order.
+	pauseMu sync.RWMutex
 
 	mu sync.Mutex
 
@@ -204,14 +210,14 @@ func (n *notifier) waitAndNotify() error {
 	}
 }
 
-// pause suspends notifications until resume is called.
+// pause suspends notifications until resume is called. Pauses may overlap.
 func (n *notifier) pause() {
-	n.pauseMu.Lock()
+	n.pauseMu.RLock()
 }
 
 // resume ends the effect of a previous call to pause.
 func (n *notifier) resume() {
-	n.pauseMu.Unlock()
+	n.pauseMu.RUnlock()
 }
 
 // once publishes notifier and initErr; checklocks does not model sync.Once

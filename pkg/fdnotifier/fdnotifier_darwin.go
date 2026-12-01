@@ -39,7 +39,9 @@ type fdInfo struct {
 type notifier struct {
 	kq int
 
-	pauseMu sync.Mutex
+	// pauseMu is as the Linux notifier's: pauses hold it for reading, and
+	// may overlap; notifications hold it for writing.
+	pauseMu sync.RWMutex
 	mu      sync.Mutex
 	fdMap   map[int32]*fdInfo
 }
@@ -189,8 +191,8 @@ func (n *notifier) waitAndNotify() error {
 	}
 }
 
-func (n *notifier) pause()  { n.pauseMu.Lock() }
-func (n *notifier) resume() { n.pauseMu.Unlock() }
+func (n *notifier) pause()  { n.pauseMu.RLock() }
+func (n *notifier) resume() { n.pauseMu.RUnlock() }
 
 var shared struct {
 	notifier *notifier

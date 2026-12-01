@@ -822,19 +822,17 @@ func (r *Repository) metadataDirectory(state *branchMetadata, parent uint64) ([]
 		directory[entry.Name] = entry
 		entries = append(entries, entry)
 	}
+	pending := r.pendingDirectoryChanges(branch.ID, parent)
 	state.mu.Lock()
 	if state.branch.Root == branch.Root {
 		// Overlay process-local batched mutations on the immutable graph view.
-		// Negative entries are explicit so a pending unlink cannot fall back to
-		// the still-current graph root and resurrect a name.
-		for key := range state.deletedEntries {
-			if key.Parent == parent {
-				delete(directory, key.Name)
-			}
-		}
-		for key, entry := range state.entries {
-			if key.Parent == parent {
-				directory[key.Name] = entry
+		// Removals are explicit so a pending unlink cannot fall back to the
+		// still-current graph root and resurrect a name.
+		for name, entry := range pending {
+			if entry == nil {
+				delete(directory, name)
+			} else {
+				directory[name] = *entry
 			}
 		}
 		entries = entries[:0]
@@ -850,6 +848,40 @@ func (r *Repository) metadataDirectory(state *branchMetadata, parent uint64) ([]
 	state.mu.Unlock()
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	return entries, nil
+}
+
+// pendingDirectoryChanges returns the names that branchID's pending metadata
+// batch puts in directory parent, with their entries, or removes from it, with
+// nil: what the graph root that the batch extends does not hold yet. Every
+// earlier change is in that root, and the batch is bounded. The names were
+// found by scanning every entry the branch's metadata held, those read from
+// the graph included: each directory's first listing cost as much as all the
+// names listed before it, and the first walk of a tree of 100,000 files in
+// 10,000 directories, in a fork or a rehydrated branch, 4.7 s.
+//
+// Preconditions: r.viewMu is locked, so that no batch changes.
+func (r *Repository) pendingDirectoryChanges(branchID string, parent uint64) map[string]*DirectoryEntry {
+	r.dirtyMu.Lock()
+	defer r.dirtyMu.Unlock()
+	batch := r.pendingMetadata[branchID]
+	if batch == nil {
+		return nil
+	}
+	var changes map[string]*DirectoryEntry
+	for key, operation := range batch.entries {
+		if key.Parent != parent {
+			continue
+		}
+		if changes == nil {
+			changes = make(map[string]*DirectoryEntry)
+		}
+		if operation.PutEntry != nil {
+			changes[key.Name] = &DirectoryEntry{Name: key.Name, Inode: operation.PutEntry.Inode}
+		} else {
+			changes[key.Name] = nil
+		}
+	}
+	return changes
 }
 
 func (r *Repository) allocateInodeLocked() (uint64, error) {

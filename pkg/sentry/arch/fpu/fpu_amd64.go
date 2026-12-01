@@ -23,6 +23,7 @@ package fpu
 import (
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cpuid"
@@ -52,9 +53,28 @@ type XstateLayout struct {
 	Components [64]XstateComponent
 }
 
+// hostXstateLayout is HostXstateLayout, once the host's FeatureSet is known.
+// A load of each thread's state asks for it twice, and a fork loads every
+// thread's: asking CPUID each time was a tenth of the Sentry's time forking
+// a process of 200 threads.
+var hostXstateLayout atomic.Pointer[XstateLayout]
+
 // HostXstateLayout returns the standard XSAVE layout used by this process.
 func HostXstateLayout() XstateLayout {
+	if layout := hostXstateLayout.Load(); layout != nil {
+		return *layout
+	}
 	fs := cpuid.HostFeatureSet()
+	layout := xstateLayoutOf(fs)
+	if fs.Function != nil {
+		// cpuid.Initialize has made the FeatureSet, which never changes.
+		hostXstateLayout.Store(&layout)
+	}
+	return layout
+}
+
+// xstateLayoutOf returns the standard XSAVE layout of fs.
+func xstateLayoutOf(fs cpuid.FeatureSet) XstateLayout {
 	size, _ := fs.ExtendedStateSize()
 	layout := XstateLayout{UseXsave: fs.UseXsave(), Size: uint32(size)}
 	if !layout.UseXsave {

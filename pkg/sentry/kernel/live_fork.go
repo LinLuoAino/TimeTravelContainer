@@ -82,6 +82,12 @@ type LiveForkOptions struct {
 	// Metrics, when non-nil, receives a timing breakdown for this attempt.
 	Metrics *LiveForkMetrics
 
+	// AddressSpaces, if not nil, holds address spaces that the child's
+	// memory managers take, made before the source paused: see
+	// LiveForkAddressSpaceCount. LiveForkMany gives them to its primary
+	// child alone; its siblings load once the source runs again.
+	AddressSpaces *mm.LiveForkAddressSpaces
+
 	// RemoteMemoryFile, when non-nil, receives a metadata-only clone of the
 	// source allocator and is populated on demand through an in-process remote
 	// snapshot provider. Ownership transfers to the returned Kernel on success
@@ -476,6 +482,7 @@ func (k *Kernel) LiveFork(ctx context.Context, opts LiveForkOptions) (*Kernel, e
 			vfs.CtxLiveForkChildBranchID:         opts.ChildBranchID,
 			vfs.CtxLiveForkTransactions:          fsTransactions,
 			mm.CtxLiveForkPMASnapshots:           pmaSnapshots,
+			mm.CtxLiveForkAddressSpaces:          opts.AddressSpaces,
 		})
 		metadataStarted := time.Now()
 		if err := streamLiveForkState(saveCtx, loadCtx, k, child, opts.Metrics); err != nil {
@@ -1457,6 +1464,25 @@ func (k *Kernel) prepareMemoryManagersForLiveFork() (mm.LiveForkPMASnapshots, fu
 		}
 	}
 	return snapshots, clear, nil
+}
+
+// LiveForkAddressSpaceCount returns how many address spaces a live fork's
+// child of k takes: one for each memory manager of its tasks. k may be
+// running, and the count change before it pauses: a child's memory manager
+// that finds no address space made for it makes its own, and those made
+// for none are released.
+func (k *Kernel) LiveForkAddressSpaceCount() int {
+	seen := make(map[*mm.MemoryManager]struct{})
+	k.tasks.mu.RLock()
+	defer k.tasks.mu.RUnlock()
+	for t := range k.tasks.Root.tids {
+		t.mu.Lock()
+		if memMgr := t.image.MemoryManager; memMgr != nil {
+			seen[memMgr] = struct{}{}
+		}
+		t.mu.Unlock()
+	}
+	return len(seen)
 }
 
 // prepareMemoryManagersForDistributedFork establishes CoW while leaving PMAs

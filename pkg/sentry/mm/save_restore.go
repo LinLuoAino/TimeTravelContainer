@@ -23,6 +23,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -30,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 type liveForkContextID int
@@ -38,7 +40,73 @@ const (
 	// CtxLiveForkPMASnapshots maps live-fork state keys to in-memory PMA
 	// metadata. It is present only while reconstructing in-process clones.
 	CtxLiveForkPMASnapshots liveForkContextID = iota
+
+	// CtxLiveForkAddressSpaces is the *LiveForkAddressSpaces that a live
+	// fork's child's memory managers take their address spaces from.
+	CtxLiveForkAddressSpaces
 )
+
+// LiveForkAddressSpaces holds address spaces made for the memory managers of
+// a live fork's child before its source paused, which they take as they
+// load. A systrap address space is a stub process, which took a fork 1-2 ms
+// for each of its source's address spaces, with the source paused.
+type LiveForkAddressSpaces struct {
+	mu     sync.Mutex
+	spaces []platform.AddressSpace
+}
+
+// NewLiveForkAddressSpaces makes n address spaces of p, at once. It makes
+// fewer if p fails to make more: the memory managers that find none left
+// make their own.
+func NewLiveForkAddressSpaces(p platform.Platform, n int) *LiveForkAddressSpaces {
+	s := &LiveForkAddressSpaces{}
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			as, err := p.NewAddressSpace()
+			if err != nil {
+				log.Warningf("Making an address space for a live fork: %v", err)
+				return
+			}
+			s.mu.Lock()
+			s.spaces = append(s.spaces, as)
+			s.mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return s
+}
+
+// take returns an address space that s holds, or nil.
+func (s *LiveForkAddressSpaces) take() platform.AddressSpace {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.spaces) == 0 {
+		return nil
+	}
+	as := s.spaces[len(s.spaces)-1]
+	s.spaces = s.spaces[:len(s.spaces)-1]
+	return as
+}
+
+// Release releases the address spaces that no memory manager took.
+func (s *LiveForkAddressSpaces) Release() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	spaces := s.spaces
+	s.spaces = nil
+	s.mu.Unlock()
+	for _, as := range spaces {
+		as.Release()
+	}
+}
 
 // LiveForkMappingIssue describes one VMA that cannot be cloned safely.
 type LiveForkMappingIssue struct {
@@ -200,9 +268,14 @@ func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 	}
 	mm.haveASIO = mm.p.SupportsAddressSpaceIO()
 	if mm.users.Load() != 0 {
-		as, err := mm.p.NewAddressSpace()
-		if err != nil {
-			panic(fmt.Sprintf("failed to create AddressSpace after restore: %v", err))
+		spaces, _ := ctx.Value(CtxLiveForkAddressSpaces).(*LiveForkAddressSpaces)
+		as := spaces.take()
+		if as == nil {
+			var err error
+			as, err = mm.p.NewAddressSpace()
+			if err != nil {
+				panic(fmt.Sprintf("failed to create AddressSpace after restore: %v", err))
+			}
 		}
 		mm.as = as
 	}

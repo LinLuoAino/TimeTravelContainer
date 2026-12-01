@@ -45,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	sentrytime "gvisor.dev/gvisor/pkg/sentry/time"
@@ -2026,6 +2027,11 @@ func (f *SandboxFamily) ForkMany(args *ForkBranchesArgs) ([]BranchInfo, error) {
 		}
 	}
 
+	// The address spaces of the first child, which loads with the source
+	// paused, are made before the source pauses.
+	addressSpaces := mm.NewLiveForkAddressSpaces(source.k.Platform, source.k.LiveForkAddressSpaceCount())
+	defer addressSpaces.Release()
+
 	metrics := make([]SandboxForkMetrics, len(childBranches))
 	if !sourceWasPaused {
 		pauseStarted := time.Now()
@@ -2073,6 +2079,7 @@ func (f *SandboxFamily) ForkMany(args *ForkBranchesArgs) ([]BranchInfo, error) {
 			FilesystemOrigins:              originPlan,
 		}
 	}
+	kernelOpts[0].AddressSpaces = addressSpaces
 	children, err := source.k.LiveForkMany(source.k.SupervisorContext(), kernelOpts, resumeSource)
 	if err != nil {
 		resumeErr := resumeSource()

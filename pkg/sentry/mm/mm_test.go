@@ -86,6 +86,12 @@ func (mm *MemoryManager) realUsageAS() uint64 {
 }
 
 func cloneMemoryManagerMetadata(ctx context.Context, src *MemoryManager) (*MemoryManager, error) {
+	return cloneMemoryManagerMetadataWith(ctx, src, nil)
+}
+
+// cloneMemoryManagerMetadataWith is cloneMemoryManagerMetadata, with values
+// added to the load's context.
+func cloneMemoryManagerMetadataWith(ctx context.Context, src *MemoryManager, values map[any]any) (*MemoryManager, error) {
 	const snapshotKey = 1
 	snapshot, err := src.PrepareLiveForkSnapshot(snapshotKey)
 	defer src.ClearLiveForkPMASnapshot()
@@ -99,15 +105,55 @@ func cloneMemoryManagerMetadata(ctx context.Context, src *MemoryManager) (*Memor
 	if _, err := state.Save(ctx, &metadata, src); err != nil {
 		return nil, fmt.Errorf("state.Save: %w", err)
 	}
-	loadCtx := context.WithValues(ctx, map[any]any{
+	loadValues := map[any]any{
 		pgalloc.CtxLiveForkClone: true,
 		CtxLiveForkPMASnapshots:  snapshots,
-	})
+	}
+	for k, v := range values {
+		loadValues[k] = v
+	}
+	loadCtx := context.WithValues(ctx, loadValues)
 	dst := &MemoryManager{}
 	if _, err := state.Load(loadCtx, &metadata, dst); err != nil {
 		return nil, fmt.Errorf("state.Load: %w", err)
 	}
 	return dst, nil
+}
+
+// TestLiveForkAddressSpaces checks that a live fork's child's memory manager
+// takes an address space made before the fork, and that those that none
+// takes are released.
+func TestLiveForkAddressSpaces(t *testing.T) {
+	ctx := contexttest.Context(t)
+	var none *LiveForkAddressSpaces
+	if none.take() != nil {
+		t.Errorf("nil LiveForkAddressSpaces gave an address space")
+	}
+	none.Release()
+
+	parent := testMemoryManager(ctx, t)
+	defer parent.DecUsers(ctx)
+	spaces := NewLiveForkAddressSpaces(platform.FromContext(ctx), 2)
+	defer spaces.Release()
+	if len(spaces.spaces) != 2 {
+		t.Fatalf("made %d address spaces, want 2", len(spaces.spaces))
+	}
+	made := map[platform.AddressSpace]bool{spaces.spaces[0]: true, spaces.spaces[1]: true}
+	child, err := cloneMemoryManagerMetadataWith(ctx, parent, map[any]any{CtxLiveForkAddressSpaces: spaces})
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadataWith: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	if !made[child.as] {
+		t.Errorf("the child's address space %v is not one made for it", child.as)
+	}
+	if len(spaces.spaces) != 1 {
+		t.Errorf("%d address spaces left, want 1", len(spaces.spaces))
+	}
+	spaces.Release()
+	if spaces.take() != nil {
+		t.Errorf("an address space is left after Release")
+	}
 }
 
 func newRemoteCloneMemoryFile(t *testing.T) *pgalloc.MemoryFile {

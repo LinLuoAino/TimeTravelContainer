@@ -4570,6 +4570,37 @@ func BenchmarkOpenFilesystemGraph(b *testing.B) {
 	}
 }
 
+// BenchmarkCheckpointFilesystemGraph checkpoints the graph of a filesystem
+// of 200,000 files, as a repository does when its journal has outgrown the
+// last checkpoint, with the graph's lock held: its encoding alone, and the
+// whole checkpoint, written and synced.
+func BenchmarkCheckpointFilesystemGraph(b *testing.B) {
+	dir := filepath.Join(b.TempDir(), "graph")
+	createFilesystemGraph(b, dir, 200000, false)
+	store, err := Open(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+	b.Run("encode", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			data, err := encodeGraphCheckpoint(&store.state)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(len(data)))
+		}
+	})
+	b.Run("checkpoint", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if err := store.Checkpoint(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(store.checkpointBytes), "checkpoint-bytes")
+	})
+}
+
 // createFilesystemGraph makes at dir the graph of a filesystem of files files
 // in 100 directories, 1,024 files a transaction, and checkpoints it if asked.
 // It returns the graph's objects and the sizes of its checkpoint and journal.

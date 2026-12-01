@@ -6957,6 +6957,10 @@ type runtimeBackend struct {
 	heldFamilies        []string
 	lockFamily          func(id string) func()
 	lockSharedLifecycle func() func()
+	// making are, by runtime, the branches the request is making in it,
+	// which its own releases of the runtime must not wait for: see
+	// beginMaking.
+	making *ownMaking
 	// forkBatches, in a daemon, coalesces the fork requests of one source
 	// that wait for their family's lock, and forkIntent is this request's,
 	// if it is one: see forkBatches.
@@ -14682,7 +14686,7 @@ func (b *runtimeBackend) forkManyNow(source selector, destinations []string, pau
 		return nil, err
 	}
 	// The new branches run before their placements exist.
-	defer b.operations.beginMaking(source.container, destinations...)()
+	defer b.beginMaking(source.container, destinations...)()
 	sourceRecord, err := persistentBranchInfo(containerInfo, source.branch)
 	if err != nil {
 		return nil, err
@@ -17766,7 +17770,7 @@ func (b *runtimeBackend) replaceRuntimeForImport(id, branch string, create func(
 			created = err == nil
 		}
 		done()
-		making := b.operations.beginMaking(id, branch)
+		making := b.beginMaking(id, branch)
 		unlock()
 		return created, making, err
 	}
@@ -17846,6 +17850,98 @@ func (b *runtimeBackend) replaceStoppedRuntime(id string, stopped bool, create f
 // runtimeListsOnly reports whether the runtime with this ID lists no branch
 // but those in seen, or is gone: a command that decided from seen to delete
 // the runtime must keep it for any other, as a remote fork's import.
+// deleteFinalRuntimeBranch deletes the runtime of target's family if it runs
+// target's branch alone, and reports whether it did. As a release does, it
+// waits for a remote fork's import into the runtime under way, which the
+// runtime lists only once it is made, and keeps a runtime that lists a branch
+// made meanwhile; but not for the branches b makes itself, as a fork rolling
+// back destroys: see beginMaking.
+func (b *runtimeBackend) deleteFinalRuntimeBranch(target selector) (bool, error) {
+	own := b.making.of(target.container)
+final:
+	for {
+		families, listErr := b.listRuntimeFamiliesOf(target.container)
+		if listErr != nil {
+			return false, nil
+		}
+		for _, family := range families {
+			if family.ID != target.container || family.branchesUnknown() || len(family.Branches) != 1 || family.Branches[0].ID != target.branch {
+				continue
+			}
+			done, ok := b.operations.beginRelease(target.container, own...)
+			if !ok {
+				b.operations.waitMadeIn(target.container, own...)
+				continue final
+			}
+			if !b.runtimeListsOnly(target.container, family.Branches) {
+				done()
+				continue final
+			}
+			_, err := b.command("delete", "--force", target.container)
+			done()
+			if err != nil {
+				return true, fmt.Errorf("deleting final physical runtime branch %s: %w", target, err)
+			}
+			return true, nil
+		}
+		return false, nil
+	}
+}
+
+// ownMaking records the branches a request marks as being made, by runtime.
+type ownMaking struct {
+	mu       sync.Mutex
+	branches map[string][]string
+}
+
+// of returns the branches m records of runtime.
+func (m *ownMaking) of(runtime string) []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.branches[runtime])
+}
+
+// beginMaking is familyOperations.beginMaking of branches of runtime, which it
+// also records as b's own until the returned function is called: a release
+// of the runtime by b, such as its rollback of a fork destroying the last
+// branch the fork made, waited for b's own marks, which only b's return
+// removes, forever, holding the family's lock.
+func (b *runtimeBackend) beginMaking(runtime string, branches ...string) func() {
+	done := b.operations.beginMaking(runtime, branches...)
+	if b.making == nil {
+		b.making = &ownMaking{}
+	}
+	m := b.making
+	m.mu.Lock()
+	if m.branches == nil {
+		m.branches = make(map[string][]string)
+	}
+	m.branches[runtime] = append(m.branches[runtime], branches...)
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			own := m.branches[runtime]
+			for _, branch := range branches {
+				if i := slices.Index(own, branch); i >= 0 {
+					own = slices.Delete(own, i, i+1)
+				}
+			}
+			if len(own) == 0 {
+				delete(m.branches, runtime)
+			} else {
+				m.branches[runtime] = own
+			}
+			m.mu.Unlock()
+			done()
+		})
+	}
+}
+
 func (b *runtimeBackend) runtimeListsOnly(id string, seen []Branch) bool {
 	families, err := b.listRuntimeFamiliesOf(id)
 	if err != nil {
@@ -19780,33 +19876,8 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 		// the runtime lists only once it is made, and keep a runtime that
 		// lists a branch made meanwhile, of which this branch alone then goes;
 		// see familyOperations.releasing.
-	final:
-		for {
-			families, listErr := b.listRuntimeFamiliesOf(target.container)
-			if listErr != nil {
-				break
-			}
-			for _, family := range families {
-				if family.ID != target.container || family.branchesUnknown() || len(family.Branches) != 1 || family.Branches[0].ID != target.branch {
-					continue
-				}
-				done, ok := b.operations.beginRelease(target.container)
-				if !ok {
-					b.operations.waitMadeIn(target.container)
-					continue final
-				}
-				if !b.runtimeListsOnly(target.container, family.Branches) {
-					done()
-					continue final
-				}
-				_, err := b.command("delete", "--force", target.container)
-				done()
-				if err != nil {
-					return fmt.Errorf("deleting final physical runtime branch %s: %w", target, err)
-				}
-				return nil
-			}
-			break
+		if deleted, err := b.deleteFinalRuntimeBranch(target); deleted || err != nil {
+			return err
 		}
 		if _, err := b.command("timetravel", target.container, "destroy-reclaim", target.branch); err == nil {
 			return nil

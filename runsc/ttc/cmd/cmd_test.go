@@ -9401,3 +9401,75 @@ func TestTriggerBindMountSourcesLooksUpBindSources(t *testing.T) {
 		t.Fatalf("bundleOf() without a bundle = %q", got)
 	}
 }
+
+// TestDeleteFinalRuntimeBranchOwnMaking checks that a request deleting the
+// runtime that runs alone a branch it is making itself, as a fork rolling back
+// does, does not wait for its own mark, which only its return removes and it
+// waited for forever, holding its family's lock; and that it waits for
+// another request's.
+func TestDeleteFinalRuntimeBranchOwnMaking(t *testing.T) {
+	dir := t.TempDir()
+	runsc := filepath.Join(dir, "runsc")
+	script := `#!/bin/sh
+if [ "$3" = "list" ]; then
+	printf '[{"id":"web","pid":%s,"status":"running"}]\n' "$PPID"
+	exit 0
+fi
+if [ "$3" = "timetravel" ] && [ "$4" = "web" ] && [ "$5" = "branches" ]; then
+	echo '[{"ID":"child","State":"running"}]'
+	exit 0
+fi
+if [ "$3" = "delete" ] && [ "$4" = "--force" ] && [ "$5" = "web" ]; then
+	touch "$0.deleted"
+	exit 0
+fi
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, operations: &familyOperations{}}
+	target := selector{container: "web", branch: "child"}
+	deleted := make(chan error, 1)
+	release := func() {
+		_, err := b.deleteFinalRuntimeBranch(target)
+		deleted <- err
+	}
+	checkDeleted := func() {
+		t.Helper()
+		if _, err := os.Stat(runsc + ".deleted"); err != nil {
+			t.Fatalf("the runtime was not deleted: %v", err)
+		}
+		_ = os.Remove(runsc + ".deleted")
+	}
+
+	// Another request making the branch keeps the runtime until it is done.
+	other := &runtimeBackend{operations: b.operations}
+	made := other.beginMaking("web", "child")
+	go release()
+	select {
+	case err := <-deleted:
+		t.Fatalf("deleteFinalRuntimeBranch went on during another request's making: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	made()
+	if err := <-deleted; err != nil {
+		t.Fatalf("deleteFinalRuntimeBranch: %v", err)
+	}
+	checkDeleted()
+
+	// The request's own making does not.
+	done := b.beginMaking("web", "child")
+	defer done()
+	go release()
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Fatalf("deleteFinalRuntimeBranch: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("deleteFinalRuntimeBranch waited for the request's own making")
+	}
+	checkDeleted()
+}

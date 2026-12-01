@@ -565,6 +565,7 @@ func (b *runtimeBackend) forBackground() *runtimeBackend {
 	background.suspendLifecycle = nil
 	background.lifecycleHold = nil
 	background.heldFamilies = nil
+	background.making = nil
 	background.mutating = false
 	background.commandName = ""
 	background.removals = nil

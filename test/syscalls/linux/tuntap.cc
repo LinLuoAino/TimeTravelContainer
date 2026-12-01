@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <arpa/inet.h>
 #include <asm-generic/errno.h>
 #include <fcntl.h>
@@ -400,10 +403,42 @@ TEST_F(TuntapTest, CreateInterface) {
 
   std::string ifname = ifr_get.ifr_name;
   EXPECT_THAT(ifname, ::testing::StartsWith("tap"));
+  // TUNSETIFF tells the caller the name the kernel chose.
+  EXPECT_EQ(std::string(ifr.ifr_name), ifname);
   EXPECT_THAT(DumpLinkNames(),
               IsPosixErrorOkAndHolds(::testing::Contains(ifname)));
   fd.reset();
   EXPECT_THAT(GetLinkByName(ifname), PosixErrorIs(ENOENT));
+}
+
+// A name with a %d asks the kernel for a new device that it numbers.
+TEST_F(TuntapTest, CreateInterfaceFromNameTemplate) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  FileDescriptor fd1 = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  FileDescriptor fd2 = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr1 = {};
+  ifr1.ifr_flags = IFF_TAP;
+  strncpy(ifr1.ifr_name, "tap%d", IFNAMSIZ);
+  struct ifreq ifr2 = ifr1;
+  ASSERT_THAT(ioctl(fd1.get(), TUNSETIFF, &ifr1), SyscallSucceeds());
+  ASSERT_THAT(ioctl(fd2.get(), TUNSETIFF, &ifr2), SyscallSucceeds());
+
+  const std::string name1 = ifr1.ifr_name;
+  const std::string name2 = ifr2.ifr_name;
+  EXPECT_THAT(name1, ::testing::StartsWith("tap"));
+  EXPECT_THAT(name2, ::testing::StartsWith("tap"));
+  EXPECT_EQ(name1.find('%'), std::string::npos);
+  EXPECT_NE(name1, name2);
+  EXPECT_THAT(DumpLinkNames(), IsPosixErrorOkAndHolds(::testing::IsSupersetOf(
+                                   {name1, name2})));
+
+  struct ifreq ifr_bad = {};
+  ifr_bad.ifr_flags = IFF_TAP;
+  strncpy(ifr_bad.ifr_name, "tap%s", IFNAMSIZ);
+  FileDescriptor fd3 = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  EXPECT_THAT(ioctl(fd3.get(), TUNSETIFF, &ifr_bad),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 TEST_F(TuntapTest, CreatePersistentInterface) {

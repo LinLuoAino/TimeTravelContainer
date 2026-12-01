@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package tundev implements the /dev/net/tun device.
 package tundev
 
@@ -106,7 +109,15 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 				ctx.Warningf("Unsupported tun flags: %x", linuxFlags)
 			}
 		}
-		return 0, fd.device.SetIff(ctx, stack.Stack, req.Name(), flags)
+		if err := fd.device.SetIff(ctx, stack.Stack, req.Name(), flags); err != nil {
+			return 0, err
+		}
+		// As Linux's tun_set_iff, tell the caller the name of its device,
+		// which it may have left to the kernel to choose.
+		clear(req.IFName[:])
+		copy(req.IFName[:], fd.device.Name())
+		_, err = req.CopyOut(t, data)
+		return 0, err
 
 	case linux.TUNSETPERSIST:
 		v := args[2].Uint()

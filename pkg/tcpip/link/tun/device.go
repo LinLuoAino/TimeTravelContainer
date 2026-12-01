@@ -12,10 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package tun
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
@@ -144,9 +149,15 @@ func (d *Device) SetIff(ctx context.Context, s *stack.Stack, name string, flags 
 }
 
 func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string, linkCaps stack.LinkEndpointCapabilities, flags Flags) (*tunEndpoint, error) {
+	// As Linux's dev_alloc_name, a name with a %d, such as "tun%d", asks for
+	// a numbered new device; any other % is invalid.
+	template := strings.Contains(name, "%")
+	if template && (strings.Count(name, "%") != 1 || !strings.Contains(name, "%d")) {
+		return nil, linuxerr.EINVAL
+	}
 	for {
 		// 1. Try to attach to an existing NIC.
-		if name != "" && !flags.Exclusive {
+		if name != "" && !template && !flags.Exclusive {
 			if linkEP := s.GetLinkEndpointByName(name); linkEP != nil {
 				packetEndpoint, ok := linkEP.(*packetsocket.Endpoint)
 				if !ok {
@@ -177,6 +188,8 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 		endpoint.Endpoint.LinkEPCapabilities = linkCaps
 		if endpoint.name == "" {
 			endpoint.name = fmt.Sprintf("%s%d", prefix, id)
+		} else if template {
+			endpoint.name = strings.Replace(name, "%d", strconv.Itoa(int(id)), 1)
 		}
 		err := s.CreateNICWithOptions(id, packetsocket.New(endpoint), stack.NICOptions{
 			Name:   endpoint.name,

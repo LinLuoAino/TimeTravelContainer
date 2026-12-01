@@ -128,6 +128,7 @@ go_test(
         "elastic_capacity_test.go",
         "elastic_cluster_test.go",
         "events_test.go",
+        "family_runtime_test.go",
         "gfx_test.go",
         "graph_references_test.go",
         "group_access_test.go",

@@ -6995,6 +6995,9 @@ type branchRemovals struct {
 	renewed bool
 	// originsDue is set once a removal left the providers to reconcile.
 	originsDue bool
+	// collectionsDue holds the families whose running Sentry collects what
+	// the removals freed, by ID.
+	collectionsDue map[string]struct{}
 }
 
 // removingBranches runs work, which removes branches, as branchRemovals
@@ -7007,6 +7010,13 @@ func (b *runtimeBackend) removingBranches(work func() error) error {
 	b.removals = removals
 	err := work()
 	b.removals = nil
+	for id := range removals.collectionsDue {
+		// A family whose last running branch went in the same command has
+		// no Sentry left to ask, nor anything open to wait for.
+		if info, loadErr := b.containerStore().LoadContainer(id); loadErr == nil && familyRuntimeLive(info, "", b.nodeID) {
+			b.collectFilesystemGarbage(info)
+		}
+	}
 	if removals.originsDue {
 		if _, reconcileErr := b.reconcileVolatileSnapshotOrigins(); reconcileErr != nil {
 			b.deferOriginReconcile(reconcileErr)
@@ -16088,14 +16098,52 @@ func (b *runtimeBackend) reclaimBranchBacking(info ttcbundle.ContainerInfo, bran
 	if err := b.containerStore().RemoveBranchFilesystems(info.ID, branch); err != nil {
 		return fmt.Errorf("removing branch filesystems: %w", err)
 	}
+	// ttcd's collection waits while the family's Sentry has the volumes open,
+	// so a family that keeps running kept what only the removed branch held
+	// for good: 256 MiB for each fork of a family that rewrote a 256 MiB file
+	// after forking. The running Sentry collects it instead, once for a
+	// command's removals.
+	live := familyRuntimeLive(info, branch.ID, b.nodeID)
 	if b.removals != nil {
+		if live {
+			if b.removals.collectionsDue == nil {
+				b.removals.collectionsDue = make(map[string]struct{})
+			}
+			b.removals.collectionsDue[info.ID] = struct{}{}
+		}
 		b.removals.originsDue = true
 		return nil
+	}
+	if live {
+		b.collectFilesystemGarbage(info)
 	}
 	if _, err := b.reconcileVolatileSnapshotOrigins(); err != nil {
 		b.deferOriginReconcile(err)
 	}
 	return nil
+}
+
+// collectFilesystemGarbage has the running Sentry of the family collect the
+// filesystem data that no branch reaches any longer.
+func (b *runtimeBackend) collectFilesystemGarbage(info ttcbundle.ContainerInfo) {
+	if _, err := b.command("timetravel", info.ID, "filesystem-gc"); err != nil && b.stderr != nil {
+		fmt.Fprintf(b.stderr, "ttc: warning: collecting the filesystem data that removing branches of %s freed, which a later removal tries again: %v\n", info.Name, err)
+	}
+}
+
+// familyRuntimeLive reports whether a branch of the family other than
+// removed runs or is paused on node (any, outside a cluster), so that the
+// family's Sentry there has its volumes open.
+func familyRuntimeLive(info ttcbundle.ContainerInfo, removed, node string) bool {
+	for _, branch := range info.Branches {
+		if branch.ID == removed || (node != "" && branch.NodeID != "" && branch.NodeID != node) {
+			continue
+		}
+		if state := normalizeLifecycleState(branch.State); state == "running" || state == "paused" {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseGraphMemoryRoots drops logical branch reachability, cascades exact

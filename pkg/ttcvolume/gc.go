@@ -71,6 +71,18 @@ func (r *Repository) GarbageCollectIdle() (bool, error) {
 // peer runtime also has the repository open, collection is safely deferred to
 // a later branch teardown or manager-side pass.
 func (r *Repository) GarbageCollectActive() (collected bool, result error) {
+	return r.garbageCollectActive(false)
+}
+
+// GarbageCollectActiveFull is GarbageCollectActive, but it also removes the
+// data objects that no graph object names, as a manager's full collection
+// does: those of a branch that ttcd removed while this runtime had the
+// repository open, which no collection of this runtime's own reclaims.
+func (r *Repository) GarbageCollectActiveFull() (collected bool, result error) {
+	return r.garbageCollectActive(true)
+}
+
+func (r *Repository) garbageCollectActive(full bool) (collected bool, result error) {
 	if r == nil || r.activeLock == nil {
 		return false, errors.New("active garbage collection requires a donated runtime repository")
 	}
@@ -88,7 +100,7 @@ func (r *Repository) GarbageCollectActive() (collected bool, result error) {
 		defer func() {
 			innerErr = errors.Join(innerErr, hostthread.Flock(fd, unix.LOCK_SH))
 		}()
-		if err := r.garbageCollectLocked(false); err != nil {
+		if err := r.garbageCollectLocked(full); err != nil {
 			return err
 		}
 		collected = true

@@ -2694,6 +2694,85 @@ func objectFile(t *testing.T, path, object string) string {
 	return filepath.Join(path, "data", "files", fmt.Sprintf("%016x", id.Snapshot), fmt.Sprintf("%02x", byte(id.Ordinal)), object+".data")
 }
 
+// A branch that ttcd removes while a runtime has the repository open leaves
+// its data behind: ttcd's collection waits for the runtime, and the removal
+// released the branch's graph objects in ttcd's own handle, so the runtime's
+// ordinary collection never learns of their data. Its full collection finds
+// and reclaims it.
+func TestActiveFullGarbageCollectReclaimsManagerRemovedBranch(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("manager-removed-branch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino, err := repository.CreateRegular(MainBranch, RootInode, "value", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, repository, MainBranch, ino, "main", 0)
+	directory, err := repository.Directory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := repository.path
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := OpenRepositoryFD(directory, CopyModeFull)
+	directory.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+
+	if err := runtime.Fork(MainBranch, "child"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runtime.WriteAt("child", ino, []byte("child"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.PublishMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	child, err := runtime.Inode("child", ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childObject := objectFile(t, path, child.Object)
+	if _, err := os.Stat(childObject); err != nil {
+		t.Fatalf("child object %q: %v", child.Object, err)
+	}
+
+	// ttcd removes the stopped child through a handle of its own, and its
+	// collection waits for the runtime.
+	daemon, err := manager.OpenPrivate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := daemon.RemoveBranch("child"); err != nil {
+		t.Fatal(err)
+	}
+	if ran, err := daemon.GarbageCollectIdle(); err != nil || ran {
+		t.Fatalf("GarbageCollectIdle with a runtime open = (%v, %v), want (false, nil)", ran, err)
+	}
+	if err := daemon.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(childObject); err != nil {
+		t.Fatalf("child object before the runtime's collection: %v", err)
+	}
+
+	if collected, err := runtime.GarbageCollectActiveFull(); err != nil || !collected {
+		t.Fatalf("GarbageCollectActiveFull = (%v, %v), want (true, nil)", collected, err)
+	}
+	if _, err := os.Stat(childObject); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("child object survived the runtime's full collection: %v", err)
+	}
+	if got := readAll(t, runtime, MainBranch, ino); got != "main" {
+		t.Fatalf("main data=%q", got)
+	}
+}
+
 func TestActiveGarbageCollectDefersForPeerRuntimeTail(t *testing.T) {
 	manager := openTestManager(t)
 	repository, err := manager.Create("active-peer-fence")

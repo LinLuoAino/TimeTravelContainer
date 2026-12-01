@@ -3067,6 +3067,15 @@ func (s *Sandbox) SnapshotFilesystemBranch(args *boot.FilesystemBranchSnapshotAr
 	return nil
 }
 
+// CollectFilesystemGarbage has the sandbox collect what no branch of its TTC
+// volumes reaches any longer.
+func (s *Sandbox) CollectFilesystemGarbage() error {
+	if err := s.call(boot.ContMgrCollectFilesystemGarbage, &struct{}{}, nil); err != nil {
+		return fmt.Errorf("collecting TTC filesystem garbage: %w", err)
+	}
+	return nil
+}
+
 // PublishBranchFilesystemMetadata publishes completed TTC filesystem metadata
 // for manager-side observations such as diff and resource accounting.
 func (s *Sandbox) PublishBranchFilesystemMetadata(id string) error {

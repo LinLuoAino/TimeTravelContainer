@@ -148,6 +148,10 @@ const (
 	// resource while preserving the selected branch's run/pause state.
 	ContMgrSnapshotFilesystemBranch = "containerManager.SnapshotFilesystemBranch"
 
+	// ContMgrCollectFilesystemGarbage collects what no branch of the family's
+	// TTC volumes reaches any longer.
+	ContMgrCollectFilesystemGarbage = "containerManager.CollectFilesystemGarbage"
+
 	// ContMgrPublishBranchFilesystemMetadata publishes completed branch-local
 	// TTC filesystem mutations for manager-side observation.
 	ContMgrPublishBranchFilesystemMetadata = "containerManager.PublishBranchFilesystemMetadata"
@@ -1274,6 +1278,31 @@ func (cm *containerManager) SnapshotFilesystemBranch(args *FilesystemBranchSnaps
 		return errors.New("missing filesystem snapshot arguments")
 	}
 	return cm.l.family.SnapshotFilesystemBranch(args.BranchID, args.ResourceID, args.Child, args.SourceWorking, args.ChildWorking)
+}
+
+// CollectFilesystemGarbage collects the data that no branch of the family's
+// TTC volumes reaches any longer, as tearing down a branch does. ttcd asks for
+// it once it has removed a branch that this Sentry no longer runs: ttcd's own
+// collection waits while a runtime has the volumes open, so a family that
+// keeps running would otherwise keep that branch's data for good.
+func (cm *containerManager) CollectFilesystemGarbage(_ *struct{}, _ *struct{}) error {
+	syscallsEnd()
+	var result error
+	seen := make(map[*ttcvolume.Repository]struct{}, len(cm.l.ttcVolumeRepositories))
+	for source, volume := range cm.l.ttcVolumeRepositories {
+		if _, duplicate := seen[volume.repository]; duplicate {
+			continue
+		}
+		seen[volume.repository] = struct{}{}
+		// A full collection: ttcd's removal released the branch's graph
+		// objects in its own handle on the repository, which no longer
+		// reclaims their data, and only a pass over the data objects finds
+		// it. Another runtime with the volume open defers it to a later pass.
+		if _, err := volume.repository.GarbageCollectActiveFull(); err != nil {
+			result = errors.Join(result, fmt.Errorf("collecting TTC filesystem %q: %w", source, err))
+		}
+	}
+	return result
 }
 
 // PublishBranchFilesystemMetadata makes completed filesystem mutations

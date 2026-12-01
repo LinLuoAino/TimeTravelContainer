@@ -134,6 +134,7 @@ func (*TimeTravel) Usage() string {
 		"timetravel [flags] <container-id> pause|resume|quarantine|unquarantine|destroy <branch-id>\n" +
 		"timetravel [flags] <container-id> filesystem-snapshot <branch-id> <volume-id> <child-filesystem-branch>\n" +
 		"timetravel [flags] <container-id> filesystem-publish <branch-id>\n" +
+		"timetravel [flags] <container-id> filesystem-gc\n" +
 		"timetravel [flags] <container-id> rename <branch-id> <new-branch-id>\n" +
 		"timetravel [flags] <container-id> checkpoint <branch-id>\n" +
 		"timetravel [flags] <container-id> dehydrate-export <branch-id>\n" +
@@ -219,7 +220,7 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 	action := f.Arg(1)
 	wantArgs := 3
 	switch action {
-	case "branches", "console-follow-family":
+	case "branches", "console-follow-family", "filesystem-gc":
 		wantArgs = 2
 	case "rename":
 		// The old name and the new one.
@@ -547,6 +548,8 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		})
 	case "filesystem-publish":
 		err = cont.Sandbox.PublishBranchFilesystemMetadata(f.Arg(2))
+	case "filesystem-gc":
+		err = cont.Sandbox.CollectFilesystemGarbage()
 	case "quarantine":
 		err = cont.Sandbox.SetBranchQuarantine(f.Arg(2), true)
 	case "unquarantine":

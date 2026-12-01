@@ -103,6 +103,10 @@ func (s *Stack) PrepareLiveForkRestore() error {
 	}
 	s.liveForkPendingConfig = nil
 	s.nics = make(map[tcpip.NICID]*nic)
+	// The saved tun/tap NICs are among the saved NICs, which are made again
+	// below, and CreateNICWithOptions preserves them again: left preserved,
+	// each would refuse to be made as a duplicate.
+	s.preservedNICs = make(map[tcpip.NICID]*nic)
 	s.loopbackNIC = nil
 	s.tables = config.tables
 	s.allowLiveTCPMigration = true

@@ -334,6 +334,7 @@ go_test(
         "conntrack_test.go",
         "forwarding_test.go",
         "iptables_test.go",
+        "live_fork_state_test.go",
         "neighbor_cache_test.go",
         "neighbor_entry_test.go",
         "nic_test.go",

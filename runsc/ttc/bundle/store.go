@@ -948,6 +948,9 @@ type ContainerInfo struct {
 	DistributedCatalogOnly bool `json:"distributed_catalog_only,omitempty"`
 	// GPUOptions are the family's GPU devices.
 	GPUOptions
+	// RecordToken is the token of the record's snapshot, which its
+	// journal's changes name: see record_journal.go.
+	RecordToken string `json:"record_token,omitempty"`
 }
 
 // TTCNetworkInterface returns the guest's name for the container's ttc
@@ -3320,6 +3323,13 @@ func (s Store) writeNewContainer(ctx context.Context, id, containerDir string, l
 			configErr = fmt.Errorf("writing OCI config: %w", err)
 		}
 	}()
+	// A token for the record's journal: see record_journal.go.
+	token, err := newRecordToken()
+	if err != nil {
+		group.Wait()
+		return err
+	}
+	record.RecordToken = token
 	staged, err := stageJSON(filepath.Join(containerDir, "container.json"), record)
 	group.Wait()
 	defer staged.discard()
@@ -3559,15 +3569,25 @@ func (s Store) mutateContainerKey(id string, mutate func(*ContainerInfo) (bool, 
 		return true, err
 	}
 	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
-	info, err := s.loadContainerKey(id)
+	record, err := readContainerRecord(directory)
 	if err != nil {
-		return !errors.Is(err, fs.ErrNotExist), err
+		return !errors.Is(err, fs.ErrNotExist), fmt.Errorf("reading container %q: %w", id, err)
+	}
+	// Two copies, one for mutate to change, and the other for what it
+	// changed.
+	info, err := decodeContainerRecord(id, record)
+	if err != nil {
+		return true, err
+	}
+	before, err := decodeContainerRecord(id, record)
+	if err != nil {
+		return true, err
 	}
 	changed, err := mutate(&info)
 	if err != nil || !changed {
 		return true, err
 	}
-	return true, writeJSON(filepath.Join(directory, "container.json"), &info)
+	return true, writeRecord(directory, record, &before, &info)
 }
 
 // LoadDistributedForkTarget resolves a hidden or published target by its
@@ -3621,12 +3641,18 @@ func (s Store) LoadDistributedForkTarget(family, transactionID string) (Containe
 }
 
 func (s Store) loadContainerKey(key string) (ContainerInfo, error) {
-	data, err := readFileWithStaleRetry(filepath.Join(s.Root, "containers", key, "container.json"))
+	record, err := readContainerRecord(filepath.Join(s.Root, "containers", key))
 	if err != nil {
 		return ContainerInfo{}, fmt.Errorf("reading container %q: %w", key, err)
 	}
-	var info ContainerInfo
-	if err := json.Unmarshal(data, &info); err != nil {
+	return decodeContainerRecord(key, record)
+}
+
+// decodeContainerRecord decodes record, the record of the container whose key
+// is key, and checks and normalizes it as loadContainerKey does.
+func decodeContainerRecord(key string, record containerRecord) (ContainerInfo, error) {
+	info, err := record.decode()
+	if err != nil {
 		return ContainerInfo{}, fmt.Errorf("decoding container %q: %w", key, err)
 	}
 	if info.ID != key || info.Name == "" || info.BundleDir == "" {
@@ -6612,12 +6638,12 @@ func (s Store) stageContainerRemoval(id string) (string, error) {
 }
 
 func loadRemovedContainerInfo(path string) (*ContainerInfo, error) {
-	data, err := readFileWithStaleRetry(filepath.Join(path, "container.json"))
+	record, err := readContainerRecord(path)
 	if err != nil {
 		return nil, err
 	}
-	var info ContainerInfo
-	if err := json.Unmarshal(data, &info); err != nil {
+	info, err := record.decode()
+	if err != nil {
 		return nil, err
 	}
 	return &info, nil

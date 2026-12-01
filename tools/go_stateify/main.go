@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Stateify provides a simple way to generate Load/Save methods based on
 // existing types and struct tags.
 package main
@@ -164,6 +167,34 @@ func scanField(name string, field *ast.Field, fn scanFunctions) {
 			}
 		}
 	}
+}
+
+// plainFields reports whether a struct's generated StateSave and StateLoad
+// methods save and load each of the fields of ss as it is: none is tagged,
+// and none is of an anonymous struct type, whose fields scanFields saves in
+// its place.
+func plainFields(ss *ast.StructType) bool {
+	if ss.Fields == nil {
+		return true
+	}
+	for _, field := range ss.Fields.List {
+		blank := len(field.Names) != 0
+		for _, name := range field.Names {
+			blank = blank && name.Name == "_"
+		}
+		if blank {
+			// Neither saved nor loaded: the clone requires it to be of no
+			// size.
+			continue
+		}
+		if _, ok := field.Type.(*ast.StructType); ok {
+			return false
+		}
+		if extractStateTag(field.Tag) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func camelCased(name string) string {
@@ -403,6 +434,24 @@ func main() {
 						value:  emitFieldValue,
 					})
 					fmt.Fprintf(outputFile, "	}\n")
+					fmt.Fprintf(outputFile, "}\n\n")
+
+					// Generate the method that tells an in-memory clone whether
+					// it may copy the struct as a whole: whether StateSave and
+					// StateLoad save and load each of its fields as it is, and
+					// do nothing else. Every struct has its own, so that none
+					// takes an embedded field's.
+					_, hasBeforeSave := simpleMethods[method{
+						typeName:   ts.Name.Name,
+						methodName: "beforeSave",
+					}]
+					_, hasCustomAfterLoad := simpleMethods[method{
+						typeName:   ts.Name.Name,
+						methodName: "afterLoad",
+					}]
+					plain := generateSaverLoader && !hasBeforeSave && !hasCustomAfterLoad && plainFields(x)
+					fmt.Fprintf(outputFile, "func (%s *%s) StatePlain() bool {\n", recv, ts.Name.Name)
+					fmt.Fprintf(outputFile, "	return %t\n", plain)
 					fmt.Fprintf(outputFile, "}\n\n")
 
 					// Define beforeSave if a definition was not found. This prevents

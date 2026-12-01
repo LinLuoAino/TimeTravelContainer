@@ -77,7 +77,7 @@ func Record(saveCtx context.Context, srcPtr any, opts SaveOptions) (*Recording, 
 	}
 	// Recording's own state goes with the recording: copies need none of
 	// it.
-	cs.recorders, cs.recordSlab, cs.slotSlab, cs.oesSlab, cs.cloneSlab = nil, nil, nil, nil, nil
+	cs.recorders, cs.recordSlab, cs.slotSlab, cs.tiSlab, cs.oesSlab, cs.cloneSlab = nil, nil, nil, nil, nil, nil
 	cs.recorded = true
 	return &Recording{cs: cs, record: time.Since(start)}, nil
 }
@@ -149,9 +149,10 @@ type cloneState struct {
 	// calls.
 	recorders []*cloneRecorder
 
-	// recordSlab and slotSlab allocate structs' records in chunks.
+	// recordSlab, slotSlab and tiSlab allocate structs' records in chunks.
 	recordSlab []structRecord
 	slotSlab   []reflect.Value
+	tiSlab     []*cloneTypeInfo
 
 	// oesSlab and cloneSlab allocate objects' states in chunks.
 	oesSlab   []objectEncodeState
@@ -167,6 +168,9 @@ type cloneState struct {
 // records are what they saved.
 type structRecord struct {
 	slots []reflect.Value
+	// tis are what the clone knows of the types of slots, by slot, for the
+	// copies, which so look none up.
+	tis []*cloneTypeInfo
 	// typ is the struct's type's rtypeOf. A struct and its first field,
 	// a struct of another type, share an address: next is the record of
 	// another struct at the same address.
@@ -207,11 +211,19 @@ type cloneTypeInfo struct {
 	registered bool
 	fields     int
 	// primitiveZero is isPrimitiveZero of the type, and plain whether its
-	// values are primitives that hold no pointers, which the clone copies
-	// as bytes.
+	// values hold no pointers and are primitives or structs of value, which
+	// the clone copies as bytes.
 	primitiveZero bool
 	plain         bool
-	size          uintptr
+	// value is whether the type is a struct that the clone records and
+	// copies as a whole, as it does a primitive: see plainStruct.
+	value bool
+	size  uintptr
+	// saverLoader is, for a struct type whose pointer is a SaverLoader,
+	// the itab of that interface, with which saverLoaderAt makes the
+	// interface of a struct of the type from its address: reflection's
+	// way, through the pointer type, took a tenth of a small branch's fork.
+	saverLoader unsafe.Pointer
 	// slots caches what the clone knows of the types of the values that a
 	// struct type's StateSave method saves, by slot.
 	slots []slotType
@@ -273,7 +285,16 @@ func (cs *cloneState) newTypeInfo(typ reflect.Type) *cloneTypeInfo {
 	case reflect.Ptr, reflect.Slice, reflect.Map, reflect.Interface:
 		ti.refs = true
 	case reflect.Struct:
+		if plain, pointers := plainStruct(typ); plain {
+			// Saved and loaded field by field, it is copied whole, as
+			// what holds no structs is.
+			ti.value, ti.plain, ti.registered = true, !pointers, true
+			break
+		}
 		ti.structs = true
+		if sl, ok := reflect.New(typ).Interface().(SaverLoader); ok {
+			ti.saverLoader = (*[2]unsafe.Pointer)(unsafe.Pointer(&sl))[0]
+		}
 		fields := cloneStructFieldsOf(typ)
 		ti.registered = fields.registered
 		ti.fields = fields.n
@@ -283,6 +304,16 @@ func (cs *cloneState) newTypeInfo(typ reflect.Type) *cloneTypeInfo {
 		ti.structs, ti.refs = elem.structs, elem.refs
 	}
 	return ti
+}
+
+// saverLoaderAt returns the SaverLoader of the struct of ti's type at p.
+//
+// Preconditions: ti.saverLoader != nil.
+func (ti *cloneTypeInfo) saverLoaderAt(p unsafe.Pointer) SaverLoader {
+	var sl SaverLoader
+	words := (*[2]unsafe.Pointer)(unsafe.Pointer(&sl))
+	words[0], words[1] = ti.saverLoader, p
+	return sl
 }
 
 // cloneStructFields holds, by rtypeOf, the cloneStructFieldsOf each struct
@@ -308,6 +339,101 @@ func cloneStructFieldsOf(typ reflect.Type) cloneStructInfo {
 type cloneStructInfo struct {
 	registered bool
 	n          int
+}
+
+// statePlain is implemented by the structs that go_stateify generates
+// StateSave and StateLoad methods for.
+type statePlain interface {
+	// StatePlain reports whether the struct's StateSave method saves each
+	// of its fields, as it is, and its StateLoad method loads each, and
+	// neither does anything else.
+	StatePlain() bool
+}
+
+var statePlainType = reflect.TypeOf((*statePlain)(nil)).Elem()
+
+// plainStructInfo is what plainStruct returns.
+type plainStructInfo struct {
+	plain, pointers bool
+}
+
+// clonePlainStructs holds, by rtypeOf, the plainStruct of each struct type
+// that a clone met.
+var clonePlainStructs sync.Map
+
+// plainStruct reports whether typ, a struct type, is a value that a clone
+// copies whole: its StateSave method saves each of its fields as it is, and
+// nothing else, and each field, but blank ones of no size, which it does not
+// save, is a primitive, a string, or an array or a struct of such. Its copy
+// is then what loading each field would make of it. It also reports whether
+// typ holds pointers, of strings, which a copy must copy as Go does.
+//
+// A struct that does more than save its fields, or saves a field that refers
+// to objects, is not: its StateSave and StateLoad methods record and copy it,
+// field by field. Each such field took a clone as long as a struct's whole
+// copy, in reflection, and most of a small branch's fork was such fields.
+func plainStruct(typ reflect.Type) (plain, pointers bool) {
+	tid := rtypeOf(typ)
+	if info, ok := clonePlainStructs.Load(tid); ok {
+		p := info.(plainStructInfo)
+		return p.plain, p.pointers
+	}
+	p := plainStructOf(typ)
+	clonePlainStructs.Store(tid, p)
+	return p.plain, p.pointers
+}
+
+func plainStructOf(typ reflect.Type) plainStructInfo {
+	if !reflect.PointerTo(typ).Implements(statePlainType) || !reflect.New(typ).Interface().(statePlain).StatePlain() {
+		return plainStructInfo{}
+	}
+	info, ok := lookupTypeInfo(typ)
+	if !ok {
+		return plainStructInfo{}
+	}
+	var p plainStructInfo
+	saved := 0
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		if f.Name == "_" {
+			if f.Type.Size() != 0 {
+				return plainStructInfo{}
+			}
+			continue
+		}
+		if saved >= len(info.Fields) || info.Fields[saved] != f.Name {
+			return plainStructInfo{}
+		}
+		saved++
+		plain, pointers := plainValue(f.Type)
+		if !plain {
+			return plainStructInfo{}
+		}
+		p.pointers = p.pointers || pointers
+	}
+	if saved != len(info.Fields) {
+		return plainStructInfo{}
+	}
+	p.plain = true
+	return p
+}
+
+// plainValue reports whether values of typ are what plainStruct allows a
+// value's fields to be, and whether they hold pointers.
+func plainValue(typ reflect.Type) (plain, pointers bool) {
+	switch typ.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		return true, false
+	case reflect.String:
+		return true, true
+	case reflect.Array:
+		return plainValue(typ.Elem())
+	case reflect.Struct:
+		return plainStruct(typ)
+	}
+	return false, false
 }
 
 // cloneObject is what the clone recorded of an object of the source's
@@ -564,6 +690,10 @@ func (cs *cloneState) visit(obj reflect.Value) {
 			cs.visit(e)
 		}
 	case reflect.Struct:
+		if cs.typeInfo(obj.Type()).value {
+			// Copied whole, it refers to nothing.
+			return
+		}
 		cs.visitStruct(obj)
 	case reflect.Array:
 		ti := cs.typeInfo(obj.Type())
@@ -589,8 +719,12 @@ func (cs *cloneState) visitStruct(obj reflect.Value) {
 		return
 	}
 	ti := cs.typeInfo(typ)
-	sl, ok := obj.Addr().Interface().(SaverLoader)
-	bo, binary := obj.Addr().Interface().(binaryObject)
+	ok := ti.saverLoader != nil
+	var bo binaryObject
+	binary := false
+	if !ok {
+		bo, binary = obj.Addr().Interface().(binaryObject)
+	}
 	if (!ok && !binary) || !ti.registered {
 		if obj.NumField() == 0 {
 			// An anonymous empty struct, as the encoder allows.
@@ -614,7 +748,7 @@ func (cs *cloneState) visitStruct(obj reflect.Value) {
 	cr.size = obj.Type().Size()
 	cr.snap = nil
 	if ok {
-		sl.StateSave(Sink{internal: objectEncoder{cr: cr}})
+		ti.saverLoaderAt(unsafe.Pointer(addr)).StateSave(Sink{internal: objectEncoder{cr: cr}})
 	} else {
 		// A foreign struct, which the encoder saves as its binary
 		// representation, as the copy loads it.
@@ -639,6 +773,11 @@ func (cs *cloneState) newStructRecord(n int) *structRecord {
 	}
 	rec.slots = cs.slotSlab[:n:n]
 	cs.slotSlab = cs.slotSlab[n:]
+	if n > len(cs.tiSlab) {
+		cs.tiSlab = make([]*cloneTypeInfo, max(n, 16*slabSize))
+	}
+	rec.tis = cs.tiSlab[:n:n]
+	cs.tiSlab = cs.tiSlab[n:]
 	return rec
 }
 
@@ -682,6 +821,7 @@ func (cr *cloneRecorder) save(slot int, obj reflect.Value) {
 	cs := cr.cs
 	for slot >= len(cr.rec.slots) {
 		cr.rec.slots = append(cr.rec.slots, reflect.Value{})
+		cr.rec.tis = append(cr.rec.tis, nil)
 	}
 	typ := obj.Type()
 	tid := rtypeOf(typ)
@@ -698,6 +838,7 @@ func (cr *cloneRecorder) save(slot int, obj reflect.Value) {
 		// The structs' StateSave methods record them, now.
 		v := addressable(obj)
 		cr.rec.slots[slot] = v
+		cr.rec.tis[slot] = ti
 		cs.visit(v)
 		return
 	}
@@ -717,6 +858,7 @@ func (cr *cloneRecorder) save(slot int, obj reflect.Value) {
 		v.Set(obj)
 	}
 	cr.rec.slots[slot] = v
+	cr.rec.tis[slot] = ti
 	if ti.refs {
 		cs.visit(v)
 	}
@@ -756,16 +898,16 @@ func (r *copyRun) copyGraph(dst reflect.Value) int {
 			for i := range rec.keys {
 				k := reflect.New(typ.Key()).Elem()
 				v := reflect.New(typ.Elem()).Elem()
-				r.copyValue(oes, k, rec.keys[i], true, nil)
-				r.copyValue(oes, v, rec.values[i], true, nil)
+				r.copyValue(oes, k, rec.keys[i], nil, true, nil)
+				r.copyValue(oes, v, rec.values[i], nil, true, nil)
 				co.clone.SetMapIndex(k, v)
 			}
 		case rec.snapshot.IsValid():
 			if co.clone.UnsafeAddr() != rec.snapshot.UnsafeAddr() {
-				r.copyValue(oes, co.clone, rec.snapshot, false, nil)
+				r.copyValue(oes, co.clone, rec.snapshot, nil, false, nil)
 			}
 		default:
-			r.copyValue(oes, co.clone, oes.obj, false, nil)
+			r.copyValue(oes, co.clone, oes.obj, nil, false, nil)
 		}
 	}
 	r.complete(objects)
@@ -856,8 +998,16 @@ func setConverted(dst, v reflect.Value) {
 // a recorded value. If wait is set, the copy waits for the objects that src
 // refers to, and fn runs once they are complete, as decodeState.waitObject
 // does.
-func (r *copyRun) copyValue(oes *objectEncodeState, dst, src reflect.Value, wait bool, fn func()) {
+//
+// ti is what the clone knows of src's type, or nil, for copyValue to look up.
+func (r *copyRun) copyValue(oes *objectEncodeState, dst, src reflect.Value, ti *cloneTypeInfo, wait bool, fn func()) {
 	cs := r.cs
+	typeInfo := func() *cloneTypeInfo {
+		if ti == nil {
+			ti = cs.typeInfo(src.Type())
+		}
+		return ti
+	}
 	switch src.Kind() {
 	case reflect.Ptr:
 		if src.IsNil() {
@@ -912,15 +1062,24 @@ func (r *copyRun) copyValue(oes *objectEncodeState, dst, src reflect.Value, wait
 			e = c
 		}
 		v := reflect.New(e.Type()).Elem()
-		r.copyValue(oes, v, e, wait, fn)
+		r.copyValue(oes, v, e, nil, wait, fn)
 		setInterface(dst, src, v)
 		return
 	case reflect.Struct:
+		if ti := typeInfo(); ti.value {
+			r.copyPlainStruct(oes, dst, src, ti)
+			break
+		}
 		rec := cs.lookupStruct(src.UnsafeAddr(), rtypeOf(src.Type()))
 		if rec == nil {
 			Failf("struct %v at %#x was not recorded", src.Type(), src.UnsafeAddr())
 		}
-		if !rec.empty {
+		if !rec.empty && ti.saverLoader != nil && rtypeOf(dst.Type()) == rtypeOf(src.Type()) && dst.CanAddr() {
+			cl := r.pushLoader()
+			cl.oes, cl.rec = oes, rec
+			ti.saverLoaderAt(unsafe.Pointer(dst.UnsafeAddr())).StateLoad(r.ctx, Source{internal: objectDecoder{cl: cl}})
+			r.popLoader(cl)
+		} else if !rec.empty {
 			switch v := dst.Addr().Interface().(type) {
 			case SaverLoader:
 				cl := r.pushLoader()
@@ -935,21 +1094,29 @@ func (r *copyRun) copyValue(oes *objectEncodeState, dst, src reflect.Value, wait
 			}
 		}
 	case reflect.Array:
-		ti := cs.typeInfo(src.Type())
+		ti := typeInfo()
 		if !ti.structs && !ti.refs {
-			if src.Len() != 0 {
-				reflect.Copy(reflectValueRWSlice3(dst, 0, dst.Len(), dst.Len()), reflectValueRWSlice3(src, 0, src.Len(), src.Len()))
+			if src.Len() == 0 {
+				break
 			}
+			if oes.id == 1 && holdsStructs(src.Type()) && dst.CanAddr() && src.CanAddr() {
+				// Structs of value, which loading leaves as the root
+				// holds them where the source's are zero.
+				mergeValue(dst, src)
+				break
+			}
+			reflect.Copy(reflectValueRWSlice3(dst, 0, dst.Len(), dst.Len()), reflectValueRWSlice3(src, 0, src.Len(), src.Len()))
 			break
 		}
+		elem := cs.typeInfo(src.Type().Elem())
 		for i := 0; i < src.Len(); i++ {
 			// The decoder waits for what each element refers to.
-			r.copyValue(oes, dst.Index(i), src.Index(i), true, nil)
+			r.copyValue(oes, dst.Index(i), src.Index(i), elem, true, nil)
 		}
 	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
-		cs.copyPrimitive(dst, src)
+		cs.copyPrimitive(dst, src, typeInfo())
 	default:
 		Failf("unknown object %#v", src.Interface())
 	}
@@ -957,6 +1124,74 @@ func (r *copyRun) copyValue(oes *objectEncodeState, dst, src reflect.Value, wait
 		// Nothing to wait for.
 		fn()
 	}
+}
+
+// copyPlainStruct makes dst, a settable struct of object oes's copy, a copy
+// of src, a recorded struct of value (see plainStruct): what its StateLoad
+// method would make of it, loading each field.
+func (r *copyRun) copyPlainStruct(oes *objectEncodeState, dst, src reflect.Value, ti *cloneTypeInfo) {
+	if rtypeOf(dst.Type()) != rtypeOf(src.Type()) {
+		setConverted(dst, src)
+		return
+	}
+	if oes.id == 1 {
+		// The root's copy is the struct that the caller gave, whose fields
+		// may hold values already. Loading leaves a field saved as zero
+		// as it is.
+		mergeValue(dst, src)
+		return
+	}
+	// Every other copy is new, and zero.
+	if ti.plain && dst.CanAddr() && src.CanAddr() {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(dst.UnsafeAddr())), ti.size), unsafe.Slice((*byte)(unsafe.Pointer(src.UnsafeAddr())), ti.size))
+		return
+	}
+	dst.Set(src)
+}
+
+// mergeValue sets what of dst, a settable value of a struct of value or of
+// an array of such, src, a value of the same type, does not hold as zero, as
+// loading it does: field by field and element by element, but for arrays of
+// primitives, which load whole unless all zero.
+func mergeValue(dst, src reflect.Value) {
+	switch src.Kind() {
+	case reflect.Struct:
+		if !dst.CanAddr() || !src.CanAddr() {
+			break
+		}
+		dstBase, srcBase := unsafe.Pointer(dst.UnsafeAddr()), unsafe.Pointer(src.UnsafeAddr())
+		typ := src.Type()
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			if f.Name == "_" {
+				continue
+			}
+			mergeValue(reflect.NewAt(f.Type, unsafe.Add(dstBase, f.Offset)).Elem(), reflect.NewAt(f.Type, unsafe.Add(srcBase, f.Offset)).Elem())
+		}
+		return
+	case reflect.Array:
+		if holdsStructs(src.Type()) {
+			for i := 0; i < src.Len(); i++ {
+				mergeValue(dst.Index(i), src.Index(i))
+			}
+			return
+		}
+	}
+	if !src.IsZero() {
+		dst.Set(src)
+	}
+}
+
+// holdsStructs reports whether typ, an array type, holds structs, in arrays
+// or not.
+func holdsStructs(typ reflect.Type) bool {
+	switch typ.Elem().Kind() {
+	case reflect.Struct:
+		return true
+	case reflect.Array:
+		return holdsStructs(typ.Elem())
+	}
+	return false
 }
 
 // setInterface sets dst, an interface, to v, a copy of what src, an
@@ -1007,7 +1242,11 @@ func (cl *cloneLoader) load(slot int, dst reflect.Value, wait bool, fn func()) {
 	if slot < len(cl.rec.slots) {
 		src = cl.rec.slots[slot]
 	}
-	if !src.IsValid() || cl.r.cs.isZeroPrimitive(src) {
+	var ti *cloneTypeInfo
+	if slot < len(cl.rec.tis) {
+		ti = cl.rec.tis[slot]
+	}
+	if !src.IsValid() || cl.r.cs.isZeroPrimitive(src, ti) {
 		// The encoder encodes nothing for a zero value, and the decoder
 		// leaves the destination as it is.
 		if wait && fn != nil {
@@ -1015,7 +1254,7 @@ func (cl *cloneLoader) load(slot int, dst reflect.Value, wait bool, fn func()) {
 		}
 		return
 	}
-	cl.r.copyValue(cl.oes, dst, src, wait, fn)
+	cl.r.copyValue(cl.oes, dst, src, ti, wait, fn)
 }
 
 // afterLoad queues fn to run once the copy of the object is complete.
@@ -1027,8 +1266,12 @@ func (cl *cloneLoader) afterLoad(fn func()) {
 // isZeroPrimitive reports whether src, an addressable value, is a zero
 // value that the encoder would encode as nothing, as isPrimitiveZero and
 // reflect.Value.IsZero do.
-func (cs *cloneState) isZeroPrimitive(src reflect.Value) bool {
-	ti := cs.typeInfo(src.Type())
+//
+// ti is what the clone knows of src's type, or nil, for it to look up.
+func (cs *cloneState) isZeroPrimitive(src reflect.Value, ti *cloneTypeInfo) bool {
+	if ti == nil {
+		ti = cs.typeInfo(src.Type())
+	}
 	if !ti.primitiveZero {
 		return false
 	}
@@ -1061,9 +1304,9 @@ func isZeroBytes(p unsafe.Pointer, size uintptr) bool {
 // copyPrimitive sets dst to src, primitives, as the decoder sets a value of
 // one type to what the encoder encoded of another, of the same kind.
 // Primitives of one type that hold no pointers are bytes to copy.
-func (cs *cloneState) copyPrimitive(dst, src reflect.Value) {
+func (cs *cloneState) copyPrimitive(dst, src reflect.Value, ti *cloneTypeInfo) {
 	if st, dt := src.Type(), dst.Type(); rtypeOf(st) == rtypeOf(dt) {
-		if ti := cs.typeInfo(st); ti.plain && dst.CanAddr() && src.CanAddr() {
+		if ti.plain && dst.CanAddr() && src.CanAddr() {
 			copy(unsafe.Slice((*byte)(unsafe.Pointer(dst.UnsafeAddr())), ti.size), unsafe.Slice((*byte)(unsafe.Pointer(src.UnsafeAddr())), ti.size))
 			return
 		}

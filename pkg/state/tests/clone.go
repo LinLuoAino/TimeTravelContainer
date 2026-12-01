@@ -150,3 +150,68 @@ type cloneShapes struct {
 	square, circle, none cloneShape
 	sq                   *cloneSquare
 }
+
+// clonePlain is a struct of values, which a clone copies whole.
+//
+// +stateify savable
+type clonePlain struct {
+	_    struct{}
+	a    int64
+	b    uint8
+	name string
+	arr  [3]clonePlainInner
+}
+
+// clonePlainInner is a struct of values inside one.
+//
+// +stateify savable
+type clonePlainInner struct {
+	x, y uint32
+}
+
+// cloneHooked is a struct of values with an afterLoad method, which a clone
+// copies field by field, and calls.
+//
+// +stateify savable
+type cloneHooked struct {
+	x      int
+	loaded int `state:"nosave"`
+}
+
+func (h *cloneHooked) afterLoad(context.Context) {
+	h.loaded++
+}
+
+// cloneUnsaved is a struct of values with a field that is not saved, which
+// a clone leaves zero.
+//
+// +stateify savable
+type cloneUnsaved struct {
+	x       int
+	runtime int `state:"nosave"`
+}
+
+// clonePlainHolder holds clonePlains in each way a clone meets them.
+//
+// +stateify savable
+type clonePlainHolder struct {
+	// v is a field, p an object of its own, inner a pointer into p, vs an
+	// array of them, and iface an interface that holds one.
+	v       clonePlain
+	p       *clonePlain
+	inner   *clonePlainInner
+	vs      []clonePlain
+	iface   any
+	hooked  cloneHooked
+	unsaved cloneUnsaved
+}
+
+// cloneXstate is what a thread's floating point state's layout is to a
+// clone: a struct of many structs of values.
+//
+// +stateify savable
+type cloneXstate struct {
+	useXsave   bool
+	size       uint32
+	components [64]clonePlainInner
+}

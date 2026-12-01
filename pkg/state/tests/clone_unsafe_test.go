@@ -363,3 +363,129 @@ func TestCloneInterfacesWithMethods(t *testing.T) {
 		t.Errorf("copies share a square")
 	}
 }
+
+func newClonePlainHolder() *clonePlainHolder {
+	p := &clonePlain{a: -2, b: 7, name: "object", arr: [3]clonePlainInner{{1, 2}, {3, 4}, {5, 6}}}
+	return &clonePlainHolder{
+		v:       clonePlain{a: 1, name: "field", arr: [3]clonePlainInner{{x: 9}}},
+		p:       p,
+		inner:   &p.arr[1],
+		vs:      []clonePlain{{a: 3}, {b: 4, name: "element"}},
+		iface:   clonePlain{a: 5, name: "held"},
+		hooked:  cloneHooked{x: 6},
+		unsaved: cloneUnsaved{x: 8, runtime: 9},
+	}
+}
+
+// checkClonePlainHolder checks that c is a copy of what newClonePlainHolder
+// made, src, of its own.
+func checkClonePlainHolder(t *testing.T, src, c *clonePlainHolder) {
+	t.Helper()
+	if c.v != src.v {
+		t.Errorf("the field is %+v, want %+v", c.v, src.v)
+	}
+	if c.p == src.p || c.p == nil || *c.p != *src.p {
+		t.Errorf("the object is %p %+v, want a copy of %+v", c.p, c.p, *src.p)
+	}
+	if c.inner != &c.p.arr[1] {
+		t.Errorf("the pointer into the object points to %p, want %p", c.inner, &c.p.arr[1])
+	}
+	if len(c.vs) != 2 || &c.vs[0] == &src.vs[0] || c.vs[0] != src.vs[0] || c.vs[1] != src.vs[1] {
+		t.Errorf("the array is %+v, want a copy of %+v", c.vs, src.vs)
+	}
+	if held, ok := c.iface.(clonePlain); !ok || held != src.iface.(clonePlain) {
+		t.Errorf("the interface holds %#v, want %#v", c.iface, src.iface)
+	}
+	if c.hooked.x != 6 || c.hooked.loaded != 1 {
+		t.Errorf("the hooked struct is %+v, want x 6, loaded once", c.hooked)
+	}
+	if c.unsaved.x != 8 || c.unsaved.runtime != 0 {
+		t.Errorf("the struct with an unsaved field is %+v, want x 8 and runtime 0", c.unsaved)
+	}
+}
+
+// TestClonePlainStructs checks that a clone copies structs of values, which
+// it copies whole, as a save and a load do, wherever it meets them: and so
+// that it does not copy whole a struct of values that does more than save
+// its fields.
+func TestClonePlainStructs(t *testing.T) {
+	if !(&clonePlain{}).StatePlain() || !(&clonePlainInner{}).StatePlain() {
+		t.Errorf("structs of saved values are not plain")
+	}
+	if (&cloneHooked{}).StatePlain() || (&cloneUnsaved{}).StatePlain() {
+		t.Errorf("a struct with an afterLoad method, or an unsaved field, is plain")
+	}
+	src := newClonePlainHolder()
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, src); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	var loaded clonePlainHolder
+	if _, err := state.Load(context.Background(), &buf, &loaded); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	checkClonePlainHolder(t, src, &loaded)
+	var cloned clonePlainHolder
+	if _, err := state.Clone(context.Background(), context.Background(), src, &cloned, state.SaveOptions{}); err != nil {
+		t.Fatalf("Clone: %v", err)
+	}
+	checkClonePlainHolder(t, src, &cloned)
+
+	// A recording keeps the values as they were.
+	rec, err := state.Record(context.Background(), src, state.SaveOptions{})
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	want := newClonePlainHolder()
+	src.v.a, src.p.arr[1].x, src.vs[1].name, src.iface = 100, 101, "changed", clonePlain{a: 102}
+	for i := 0; i < 2; i++ {
+		var c clonePlainHolder
+		if _, err := rec.Copy(context.Background(), &c); err != nil {
+			t.Fatalf("Copy: %v", err)
+		}
+		checkClonePlainHolder(t, want, &c)
+	}
+}
+
+// TestClonePlainRootFields checks that a clone into a root that holds values
+// already leaves those of its fields of value that the source has zero, as
+// a load does.
+func TestClonePlainRootFields(t *testing.T) {
+	src := &clonePlain{b: 5, arr: [3]clonePlainInner{{x: 1}}}
+	preset := func() clonePlain {
+		return clonePlain{a: 42, name: "kept", arr: [3]clonePlainInner{{y: 7}, {x: 8}}}
+	}
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, &clonePlainHolder{v: *src}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded := clonePlainHolder{v: preset()}
+	if _, err := state.Load(context.Background(), &buf, &loaded); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cloned := clonePlainHolder{v: preset()}
+	if _, err := state.Clone(context.Background(), context.Background(), &clonePlainHolder{v: *src}, &cloned, state.SaveOptions{}); err != nil {
+		t.Fatalf("Clone: %v", err)
+	}
+	if cloned.v != loaded.v {
+		t.Errorf("the clone's field is %+v, the load's %+v", cloned.v, loaded.v)
+	}
+}
+
+// BenchmarkClonePlain clones threads' worth of layouts.
+func BenchmarkClonePlain(b *testing.B) {
+	layouts := make([]*cloneXstate, 200)
+	for i := range layouts {
+		layouts[i] = &cloneXstate{useXsave: true, size: 2696}
+		for j := range layouts[i].components {
+			layouts[i].components[j] = clonePlainInner{x: uint32(j), y: uint32(j * 64)}
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		var dst []*cloneXstate
+		if _, err := state.Clone(context.Background(), context.Background(), &layouts, &dst, state.SaveOptions{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

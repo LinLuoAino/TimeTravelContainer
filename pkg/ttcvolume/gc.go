@@ -64,6 +64,31 @@ func (r *Repository) GarbageCollectIdle() (bool, error) {
 	return true, r.withLock(func() error { return r.garbageCollectLocked(true) })
 }
 
+// RepositoryLeased reports whether a runtime holds the lifecycle lease of the
+// repository at path, which makes GarbageCollectIdle skip it, without opening
+// the repository: an opening loads its whole graph with the graph's lock held,
+// and the runtime's file operations waited for it, 0.8 s for a graph of
+// 200,000 files, at each pass of a collection that then skipped it. A
+// runtime may take the lease once this returns; GarbageCollectIdle looks
+// again.
+func RepositoryLeased(path string) (bool, error) {
+	active, err := os.OpenFile(filepath.Join(path, "active.lock"), os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("opening repository lifecycle lock: %w", err)
+	}
+	defer active.Close()
+	if err := unix.Flock(int(active.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return true, nil
+		}
+		return false, fmt.Errorf("probing repository lifecycle lock: %w", err)
+	}
+	return false, unix.Flock(int(active.Fd()), unix.LOCK_UN)
+}
+
 // GarbageCollectActive performs collection from a descriptor-backed runtime
 // repository when this runtime is its only active user. The lifecycle lock is
 // upgraded while holding the repository mutation lock, so another Sentry's

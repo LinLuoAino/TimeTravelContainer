@@ -2699,6 +2699,44 @@ func objectFile(t *testing.T, path, object string) string {
 // released the branch's graph objects in ttcd's own handle, so the runtime's
 // ordinary collection never learns of their data. Its full collection finds
 // and reclaims it.
+// RepositoryLeased sees a runtime's lifecycle lease without opening the
+// repository, and the lease's end.
+func TestRepositoryLeased(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("leased")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := repository.path
+	if leased, err := RepositoryLeased(path); err != nil || leased {
+		t.Fatalf("RepositoryLeased of a manager's repository = %v, %v; want false", leased, err)
+	}
+	directory, err := repository.Directory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := OpenRepositoryFD(directory, CopyModeFull)
+	directory.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leased, err := RepositoryLeased(path); err != nil || !leased {
+		t.Fatalf("RepositoryLeased of a runtime's repository = %v, %v; want true", leased, err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if leased, err := RepositoryLeased(path); err != nil || leased {
+		t.Fatalf("RepositoryLeased after the runtime closed = %v, %v; want false", leased, err)
+	}
+	if leased, err := RepositoryLeased(filepath.Join(t.TempDir(), "absent")); err != nil || leased {
+		t.Fatalf("RepositoryLeased of no repository = %v, %v; want false", leased, err)
+	}
+}
+
 func TestActiveFullGarbageCollectReclaimsManagerRemovedBranch(t *testing.T) {
 	manager := openTestManager(t)
 	repository, err := manager.Create("manager-removed-branch")

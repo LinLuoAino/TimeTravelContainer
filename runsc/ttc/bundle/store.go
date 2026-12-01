@@ -5958,6 +5958,12 @@ func (s Store) GarbageCollectRepositories() (int, error) {
 				continue
 			}
 		}
+		// The collection skips a repository that a runtime has: leave it
+		// unopened. Its graph changes while the runtime runs, so each pass
+		// loaded it, and the runtime's file operations waited meanwhile.
+		if leased, err := ttcvolume.RepositoryLeased(path); err == nil && leased {
+			continue
+		}
 		repository, err := manager.OpenPrivate(path)
 		if err != nil {
 			// Cluster metadata describes the family on every node, while private

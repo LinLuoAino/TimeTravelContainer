@@ -3600,9 +3600,16 @@ func (f *SandboxFamily) ResidentMemory(args *FamilyResidentMemoryArgs, out *Fami
 		out.VersionChunks = residentMemoryVersionChunks(heldIDs, residentMemoryVersionRuns(files.files, heldRanges))
 	}
 	out.Branches = make([]BranchResidentMemory, 0, len(ids))
-	for _, id := range ids {
+	for i, id := range ids {
 		f.mu.Lock()
-		state := f.branches[id].state
+		if f.branches[id] != branches[i] {
+			// Removed since the branches were listed, as a failed fork's
+			// placeholder is: looked up again, it was nil, which panicked,
+			// and took the family's Sentry down.
+			f.mu.Unlock()
+			continue
+		}
+		state := branches[i].state
 		f.mu.Unlock()
 		account := BranchResidentMemory{ID: id, State: string(state)}
 		if index := slices.Index(heldIDs, id); index >= 0 {

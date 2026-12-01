@@ -172,6 +172,44 @@ func TestWaitExecSessionConsumesAlreadyExitedTransientSession(t *testing.T) {
 	}
 }
 
+// TestResidentMemoryOfABranchRemovedMeanwhile checks that the accounting of a
+// family's resident memory survives a branch removed after the accounting
+// listed the family's branches, as a failed fork's placeholder is, and leaves
+// it out. It panicked, which took the family's Sentry down.
+func TestResidentMemoryOfABranchRemovedMeanwhile(t *testing.T) {
+	family := &SandboxFamily{
+		loaderBranchID: "a",
+		branches: map[string]*sandboxBranch{
+			"a": {id: "a", state: BranchRunning},
+			"b": {id: "b", state: BranchCreating},
+		},
+	}
+	a := family.branches["a"]
+	// The accounting lists the branches, and waits for a's lock.
+	a.opMu.Lock()
+	done := make(chan error, 1)
+	var out FamilyResidentMemory
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("panic: %v", r)
+			}
+		}()
+		done <- family.ResidentMemory(nil, &out)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	family.mu.Lock()
+	delete(family.branches, "b")
+	family.mu.Unlock()
+	a.opMu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("ResidentMemory: %v", err)
+	}
+	if len(out.Branches) != 1 || out.Branches[0].ID != "a" {
+		t.Errorf("accounted branches %+v, want a alone", out.Branches)
+	}
+}
+
 // Versions become bitmaps of 256, from runs of them, whatever MemoryFile holds
 // them: a version held twice is one bit.
 func TestResidentMemoryVersionChunksBoundFragmentation(t *testing.T) {

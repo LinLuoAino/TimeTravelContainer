@@ -52,6 +52,15 @@ func TestCloneCopyKeepsHoles(t *testing.T) {
 	if err := source.Truncate(3 * mib); err != nil {
 		t.Fatal(err)
 	}
+	// APFS can allocate the zeros that a write past the end or an extending
+	// truncate leaves, when it writes the file back, so the store punches the
+	// holes of its sparse objects; so does the test. The holes are checked
+	// written back, as the clone reads them.
+	punchHole(source, 64<<10, mib-64<<10)
+	punchHole(source, mib+64<<10, 2*mib-64<<10)
+	if err := source.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	if hole, err := unix.Seek(int(source.Fd()), 0, unix.SEEK_HOLE); err != nil || hole != 64<<10 {
 		source.Close()
 		t.Skipf("the host's temporary file system has no holes (SEEK_HOLE: %d, %v)", hole, err)

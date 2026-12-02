@@ -317,10 +317,10 @@ const wholeFileCopyBufferSize = 1 << 20
 // copyWholeFile copies source into the empty destination, as a volume copies
 // a shared object that a branch writes when the host cannot reflink it. It
 // copies only the extents of data that lseek(2)'s SEEK_DATA and SEEK_HOLE
-// find, and gives destination source's size, so that source's holes stay
-// holes: it read and wrote them all, and a branch's first write to a sparse
-// file of 1 GiB with 1 MiB of data copied 1 GiB onto the host's disk. A file
-// system that cannot tell holes has none.
+// find, gives destination source's size, and punches the rest, so that
+// source's holes stay holes: it read and wrote them all, and a branch's first
+// write to a sparse file of 1 GiB with 1 MiB of data copied 1 GiB onto the
+// host's disk. A file system that cannot tell holes has none.
 //
 // It deliberately uses pread and pwrite instead of io.Copy. The latter
 // selects copy_file_range for two *os.File values, which would require
@@ -333,6 +333,11 @@ func copyWholeFile(destination, source *os.File) error {
 	}
 	size := stat.Size
 	buffer := make([]byte, min(wholeFileCopyBufferSize, max(size, 1)))
+	// The holes before the extents of data, which punchHole makes in
+	// destination once it has its size, as writeExtents does.
+	type gap struct{ offset, length int64 }
+	var gaps []gap
+	var dataEnd int64
 	for offset := int64(0); offset < size; {
 		data, hole, err := nextDataExtent(source, offset, size)
 		if err != nil {
@@ -341,6 +346,7 @@ func copyWholeFile(destination, source *os.File) error {
 		if data >= size {
 			break
 		}
+		gaps = append(gaps, gap{dataEnd, data - dataEnd})
 		for data < hole {
 			want := min(int64(len(buffer)), hole-data)
 			read, readErr := source.ReadAt(buffer[:want], data)
@@ -358,9 +364,16 @@ func copyWholeFile(destination, source *os.File) error {
 				return readErr
 			}
 		}
+		dataEnd = hole
 		offset = hole
 	}
-	return destination.Truncate(size)
+	if err := destination.Truncate(size); err != nil {
+		return err
+	}
+	for _, g := range append(gaps, gap{dataEnd, size - dataEnd}) {
+		punchHole(destination, g.offset, g.length)
+	}
+	return nil
 }
 
 // nextDataExtent returns the first extent of data in file at or after

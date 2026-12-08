@@ -84,7 +84,7 @@ func parseCgroupRoot(r io.Reader) string {
 		}
 		fstype := fields[len(fields)-3]
 		if fstype == cgroupv1FsName || fstype == cgroupv2FsName {
-			mountPoint := fields[4]
+			mountPoint := unescapeMountInfoPath(fields[4])
 			// If mountPoint is a controller subdirectory (e.g., /sys/fs/cgroup/memory,
 			// /sys/fs/cgroup/cpu,cpuacct, or /sys/fs/cgroup/unified), return its parent
 			// directory as the cgroup root. Otherwise, return mountPoint directly
@@ -98,6 +98,30 @@ func parseCgroupRoot(r io.Reader) string {
 		}
 	}
 	return "/sys/fs/cgroup"
+}
+
+// parseCgroupV1Mountpoints returns each controller's actual mount point.
+func parseCgroupV1Mountpoints(r io.Reader) map[string]string {
+	mountpoints := make(map[string]string)
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 9 || fields[len(fields)-3] != cgroupv1FsName {
+			continue
+		}
+		mountpoint := unescapeMountInfoPath(fields[4])
+		for _, option := range strings.Split(fields[len(fields)-1], ",") {
+			controllerName := strings.TrimPrefix(option, "name=")
+			if _, ok := controllers[controllerName]; ok {
+				mountpoints[controllerName] = mountpoint
+			}
+		}
+	}
+	return mountpoints
+}
+
+func unescapeMountInfoPath(path string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(path)
 }
 
 var controllers = map[string]controller{
@@ -398,9 +422,17 @@ type Cgroup interface {
 //	Name='foo/bar' and Parent[ctrl]="/user.slice", then it will map to
 //	/sys/fs/cgroup/<ctrl>/user.slice/foo/bar
 type cgroupV1 struct {
-	Name    string            `json:"name"`
-	Parents map[string]string `json:"parents"`
-	Own     map[string]bool   `json:"own"`
+	Name        string            `json:"name"`
+	Parents     map[string]string `json:"parents"`
+	Mountpoints map[string]string `json:"mountpoints,omitempty"`
+	Own         map[string]bool   `json:"own"`
+}
+
+func (c *cgroupV1) mountpoint(controllerName string) string {
+	if mountpoint := c.Mountpoints[controllerName]; mountpoint != "" {
+		return mountpoint
+	}
+	return filepath.Join(cgroupRoot(), controllerName)
 }
 
 // NewFromPath creates a new Cgroup instance from the specified relative path.
@@ -480,10 +512,16 @@ func new(pid, cgroupsPath string, useSystemd bool) (Cgroup, error) {
 			return nil, err
 		}
 	} else {
+		mountpoints := make(map[string]string)
+		if f, openErr := os.Open(filepath.Join(procRoot, "self/mountinfo")); openErr == nil {
+			mountpoints = parseCgroupV1Mountpoints(f)
+			f.Close()
+		}
 		cg = &cgroupV1{
-			Name:    cgroupsPath,
-			Parents: parents,
-			Own:     make(map[string]bool),
+			Name:        cgroupsPath,
+			Parents:     parents,
+			Mountpoints: mountpoints,
+			Own:         make(map[string]bool),
 		}
 	}
 	log.Debugf("New cgroup for pid: %s, %T: %+v", pid, cg, cg)
@@ -679,6 +717,9 @@ func (c *cgroupV1) Update(res *specs.LinuxResources) error {
 // should be skipped, it also returns the error it got.
 func createController(c Cgroup, name string) (bool, error) {
 	ctrlrPath := filepath.Join(cgroupRoot(), name)
+	if cg, ok := c.(*cgroupV1); ok {
+		ctrlrPath = cg.mountpoint(name)
+	}
 	if _, err := os.Stat(ctrlrPath); err != nil {
 		return os.IsNotExist(err), err
 	}
@@ -740,7 +781,7 @@ func (c *cgroupV1) Join() (func(), error) {
 	for ctrlr, path := range paths {
 		// Skip controllers we don't handle.
 		if _, ok := controllers[ctrlr]; ok {
-			fullPath := filepath.Join(cgroupRoot(), ctrlr, path)
+			fullPath := filepath.Join(c.mountpoint(ctrlr), path)
 			undoPaths = append(undoPaths, fullPath)
 		}
 	}
@@ -842,7 +883,7 @@ func (c *cgroupV1) MakePath(controllerName string) string {
 	if parent, ok := c.Parents[controllerName]; ok {
 		path = filepath.Join(parent, c.Name)
 	}
-	return filepath.Join(cgroupRoot(), controllerName, path)
+	return filepath.Join(c.mountpoint(controllerName), path)
 }
 
 type controller interface {

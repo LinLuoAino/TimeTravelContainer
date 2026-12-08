@@ -342,6 +342,29 @@ func TestCPU(t *testing.T) {
 	}
 }
 
+func TestCPUSetNoPrefix(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cpus"), nil, 0666); err != nil {
+		t.Fatalf("os.WriteFile(cpus): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mems"), nil, 0666); err != nil {
+		t.Fatalf("os.WriteFile(mems): %v", err)
+	}
+	if err := setCPUSet(nil, dir, func(name string) string { return strings.TrimPrefix(name, "cpuset.") }); err != nil {
+		t.Fatalf("setCPUSet(): %v", err)
+	}
+	for _, name := range []string{"cpus", "mems"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("expected noprefix file %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"cpuset.cpus", "cpuset.mems"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("unexpected prefixed file %q", name)
+		}
+	}
+}
+
 func TestCPUSet(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1113,7 +1136,7 @@ func TestParseCgroupV1Mountpoints(t *testing.T) {
 	mountinfo := `41 35 0:36 / /dev/cpuset rw shared:16 - cgroup none rw,cpuset,noprefix,cpuset_v2_mode
 42 35 0:37 / /dev/memcg rw shared:17 - cgroup none rw,memory
 43 35 0:38 / /dev/cpu\040acct rw shared:18 - cgroup none rw,cpu,cpuacct`
-	got := parseCgroupV1Mountpoints(strings.NewReader(mountinfo))
+	got, noPrefix := parseCgroupV1Mountpoints(strings.NewReader(mountinfo))
 	for controllerName, want := range map[string]string{
 		"cpuset":  "/dev/cpuset",
 		"memory":  "/dev/memcg",
@@ -1123,6 +1146,9 @@ func TestParseCgroupV1Mountpoints(t *testing.T) {
 		if got[controllerName] != want {
 			t.Errorf("mountpoint for %q = %q, want %q", controllerName, got[controllerName], want)
 		}
+	}
+	if !noPrefix["cpuset"] || noPrefix["cpu"] {
+		t.Errorf("noprefix controllers = %v, want only cpuset", noPrefix)
 	}
 }
 

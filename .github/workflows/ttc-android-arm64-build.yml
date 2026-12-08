@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: TTC Android device binaries
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Linux arm64 binaries
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    container:
+      image: ubuntu:22.04
+      volumes:
+        - /usr/share/dotnet:/runner-free/dotnet
+        - /usr/local/lib/android:/runner-free/android
+        - /opt/ghc:/runner-free/ghc
+        - /opt/hostedtoolcache:/runner-free/toolcache
+    env:
+      CI_BAZEL_DISK_CACHE_SIZE: 3G
+    steps:
+      - name: Free disk space
+        run: rm -rf /runner-free/*/* || true
+      - name: Install git
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates git >/dev/null
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: ttc-bazel-linux-arm64-v1-${{ github.sha }}
+          restore-keys: ttc-bazel-linux-arm64-v1-
+      - name: Install build dependencies
+        run: tools/ci/ci.sh setup
+      - name: Build and verify TTC binaries
+        env:
+          RELEASE: "1"
+        run: tools/ci/ci.sh release-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ttc-linux-arm64
+          path: ci-out/release/ttc-linux-arm64.zip
+          retention-days: 7
+          if-no-files-found: error

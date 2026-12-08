@@ -101,8 +101,9 @@ func parseCgroupRoot(r io.Reader) string {
 }
 
 // parseCgroupV1Mountpoints returns each controller's actual mount point.
-func parseCgroupV1Mountpoints(r io.Reader) map[string]string {
+func parseCgroupV1Mountpoints(r io.Reader) (map[string]string, map[string]bool) {
 	mountpoints := make(map[string]string)
+	noPrefix := make(map[string]bool)
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -110,14 +111,18 @@ func parseCgroupV1Mountpoints(r io.Reader) map[string]string {
 			continue
 		}
 		mountpoint := unescapeMountInfoPath(fields[4])
-		for _, option := range strings.Split(fields[len(fields)-1], ",") {
+		options := strings.Split(fields[len(fields)-1], ",")
+		for _, option := range options {
 			controllerName := strings.TrimPrefix(option, "name=")
 			if _, ok := controllers[controllerName]; ok {
 				mountpoints[controllerName] = mountpoint
+				if slices.Contains(options, "noprefix") && controllerName == "cpuset" {
+					noPrefix[controllerName] = true
+				}
 			}
 		}
 	}
-	return mountpoints
+	return mountpoints, noPrefix
 }
 
 func unescapeMountInfoPath(path string) string {
@@ -422,10 +427,11 @@ type Cgroup interface {
 //	Name='foo/bar' and Parent[ctrl]="/user.slice", then it will map to
 //	/sys/fs/cgroup/<ctrl>/user.slice/foo/bar
 type cgroupV1 struct {
-	Name        string            `json:"name"`
-	Parents     map[string]string `json:"parents"`
-	Mountpoints map[string]string `json:"mountpoints,omitempty"`
-	Own         map[string]bool   `json:"own"`
+	Name              string            `json:"name"`
+	Parents           map[string]string `json:"parents"`
+	Mountpoints       map[string]string `json:"mountpoints,omitempty"`
+	NoPrefix          map[string]bool   `json:"no_prefix,omitempty"`
+	Own               map[string]bool   `json:"own"`
 }
 
 func (c *cgroupV1) mountpoint(controllerName string) string {
@@ -433,6 +439,13 @@ func (c *cgroupV1) mountpoint(controllerName string) string {
 		return mountpoint
 	}
 	return filepath.Join(cgroupRoot(), controllerName)
+}
+
+func (c *cgroupV1) cpusetFile(name string) string {
+	if c.NoPrefix["cpuset"] {
+		return strings.TrimPrefix(name, "cpuset.")
+	}
+	return name
 }
 
 // NewFromPath creates a new Cgroup instance from the specified relative path.
@@ -513,14 +526,16 @@ func new(pid, cgroupsPath string, useSystemd bool) (Cgroup, error) {
 		}
 	} else {
 		mountpoints := make(map[string]string)
+		noPrefix := make(map[string]bool)
 		if f, openErr := os.Open(filepath.Join(procRoot, "self/mountinfo")); openErr == nil {
-			mountpoints = parseCgroupV1Mountpoints(f)
+			mountpoints, noPrefix = parseCgroupV1Mountpoints(f)
 			f.Close()
 		}
 		cg = &cgroupV1{
 			Name:        cgroupsPath,
 			Parents:     parents,
 			Mountpoints: mountpoints,
+			NoPrefix:    noPrefix,
 			Own:         make(map[string]bool),
 		}
 	}
@@ -670,7 +685,13 @@ func (c *cgroupV1) Install(res *specs.LinuxResources) error {
 		// Only set controllers that were created by me.
 		c.Own[key] = true
 		path := c.MakePath(key)
-		if err := ctrlr.set(res, path); err != nil {
+		set := ctrlr.set
+		if key == "cpuset" {
+			set = func(spec *specs.LinuxResources, path string) error {
+				return setCPUSet(spec, path, c.cpusetFile)
+			}
+		}
+		if err := set(res, path); err != nil {
 			return err
 		}
 	}
@@ -703,7 +724,13 @@ func (c *cgroupV1) Update(res *specs.LinuxResources) error {
 			return fmt.Errorf("failed to stat cgroup %q: %w", key, err)
 		}
 
-		if err := ctrlr.set(res, path); err != nil {
+		set := ctrlr.set
+		if key == "cpuset" {
+			set = func(spec *specs.LinuxResources, path string) error {
+				return setCPUSet(spec, path, c.cpusetFile)
+			}
+		}
+		if err := set(res, path); err != nil {
 			return fmt.Errorf("failed to set %q cgroup: %w", key, err)
 		}
 	}
@@ -860,7 +887,7 @@ func (c *cgroupV1) CPUUsage() (uint64, error) {
 // NumCPU returns the number of CPUs configured in 'cpuset/cpuset.cpus'.
 func (c *cgroupV1) NumCPU() (int, error) {
 	path := c.MakePath("cpuset")
-	cpuset, err := getValue(path, "cpuset.cpus")
+	cpuset, err := getValue(path, c.cpusetFile("cpuset.cpus"))
 	if err != nil {
 		return 0, err
 	}
@@ -1008,23 +1035,29 @@ func (*cpuSet) skip(spec *specs.LinuxResources) error {
 }
 
 func (*cpuSet) set(spec *specs.LinuxResources, path string) error {
+	return setCPUSet(spec, path, func(name string) string { return name })
+}
+
+func setCPUSet(spec *specs.LinuxResources, path string, fileName func(string) string) error {
 	// cpuset.cpus and mems are required fields, but are not set on a new cgroup.
 	// If not set in the spec, get it from one of the ancestors cgroup.
+	cpusFile := fileName("cpuset.cpus")
+	memsFile := fileName("cpuset.mems")
 	if spec == nil || spec.CPU == nil || spec.CPU.Cpus == "" {
-		if _, err := fillFromAncestor(filepath.Join(path, "cpuset.cpus")); err != nil {
+		if _, err := fillFromAncestor(filepath.Join(path, cpusFile)); err != nil {
 			return err
 		}
 	} else {
-		if err := setValue(path, "cpuset.cpus", spec.CPU.Cpus); err != nil {
+		if err := setValue(path, cpusFile, spec.CPU.Cpus); err != nil {
 			return err
 		}
 	}
 
 	if spec == nil || spec.CPU == nil || spec.CPU.Mems == "" {
-		_, err := fillFromAncestor(filepath.Join(path, "cpuset.mems"))
+		_, err := fillFromAncestor(filepath.Join(path, memsFile))
 		return err
 	}
-	return setValue(path, "cpuset.mems", spec.CPU.Mems)
+	return setValue(path, memsFile, spec.CPU.Mems)
 }
 
 type blockIO struct {

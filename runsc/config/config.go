@@ -154,6 +154,9 @@ type Config struct {
 	// processes. The default is the shared empty "null" network namespace.
 	GoferNetworkNamespace GoferNetworkNamespace `flag:"gofer-network-namespace"`
 
+	// GoferNamespaceMode controls optional Android compatibility behavior.
+	GoferNamespaceMode GoferNamespaceMode `flag:"EXPERIMENTAL-gofer-namespaces"`
+
 	// EnableRaw indicates whether raw sockets should be enabled. Raw
 	// sockets are disabled by stripping CAP_NET_RAW from the list of
 	// capabilities.
@@ -1019,6 +1022,38 @@ func (n NetworkType) String() string {
 	}
 	panic(fmt.Sprintf("Invalid network type %d", n))
 }
+
+// GoferNamespaceMode controls which host namespaces the gofer creates.
+type GoferNamespaceMode string
+
+const (
+	// GoferNamespaceModeFull creates all supported process namespaces.
+	GoferNamespaceModeFull GoferNamespaceMode = "full"
+	// GoferNamespaceModeWithoutPIDIPC omits PID and IPC namespaces. This is an
+	// explicit compatibility mode for hosts whose kernels do not support them.
+	GoferNamespaceModeWithoutPIDIPC GoferNamespaceMode = "without-pid-ipc"
+)
+
+func goferNamespaceModePtr(v GoferNamespaceMode) *GoferNamespaceMode {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (m *GoferNamespaceMode) Set(v string) error {
+	switch v {
+	case string(GoferNamespaceModeFull), string(GoferNamespaceModeWithoutPIDIPC):
+		*m = GoferNamespaceMode(v)
+		return nil
+	default:
+		return fmt.Errorf("invalid gofer namespace mode %q; must be full or without-pid-ipc", v)
+	}
+}
+
+// Get implements flag.Value.
+func (m GoferNamespaceMode) Get() any { return m }
+
+// String implements flag.Value.
+func (m GoferNamespaceMode) String() string { return string(m) }
 
 // GoferNetworkNamespace controls the network namespace used by gofer processes.
 type GoferNetworkNamespace string

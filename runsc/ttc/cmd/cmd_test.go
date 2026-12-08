@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
@@ -4726,6 +4727,12 @@ func TestUnsafeNoHostIsolationRequiresExplicitOptIn(t *testing.T) {
 	wantHardened := append([]string{"--root", "/runtime", "--platform=" + defaultRuntimePlatform, "--panic-log=/runtime/sentry-panic.log", "--rootless=true", "--network=none", "--directfs=false", "--allow-suid=true", "--overlay2=all:memory", "--memory-file-huge-tmpfs=true"}, dcache...)
 	if got := (&runtimeBackend{root: "/runtime"}).configuredRunscArgs(); !reflect.DeepEqual(got, wantHardened) {
 		t.Errorf("hardened runsc args=%q, want %q", got, wantHardened)
+	}
+	wantAndroidCompat := append([]string(nil), wantHardened[:5]...)
+	wantAndroidCompat = append(wantAndroidCompat, "--EXPERIMENTAL-gofer-namespaces=without-pid-ipc")
+	wantAndroidCompat = append(wantAndroidCompat, wantHardened[5:]...)
+	if got := (&runtimeBackend{root: "/runtime", experimentalGoferNamespaces: config.GoferNamespaceModeWithoutPIDIPC}).configuredRunscArgs(); !reflect.DeepEqual(got, wantAndroidCompat) {
+		t.Errorf("Android-compatible runsc args=%q, want %q", got, wantAndroidCompat)
 	}
 	wantHost := append([]string{"--root", "/runtime", "--platform=" + defaultRuntimePlatform, "--panic-log=/runtime/sentry-panic.log", "--rootless=true", "--network=host", "--directfs=false", "--allow-suid=true", "--overlay2=all:memory", "--memory-file-huge-tmpfs=true"}, dcache...)
 	if got := (&runtimeBackend{root: "/runtime"}).configuredRunscArgsForNetwork("host"); !reflect.DeepEqual(got, wantHost) {

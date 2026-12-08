@@ -42,6 +42,9 @@ func TestDefault(t *testing.T) {
 	if c.GoferNetworkNamespace != GoferNetworkNamespaceNull {
 		t.Errorf("GoferNetworkNamespace=%q, want null", c.GoferNetworkNamespace)
 	}
+	if c.GoferNamespaceMode != GoferNamespaceModeFull {
+		t.Errorf("GoferNamespaceMode=%q, want full", c.GoferNamespaceMode)
+	}
 	if c.UseNetworkProxy() {
 		t.Errorf("UseNetworkProxy()=true, want false")
 	}
@@ -50,6 +53,28 @@ func TestDefault(t *testing.T) {
 	flags := c.ToFlags()
 	if len(flags) > 0 {
 		t.Errorf("default flags not set correctly for: %s", flags)
+	}
+}
+
+func TestGoferNamespaceModeFlag(t *testing.T) {
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(flags)
+	if err := flags.Set("EXPERIMENTAL-gofer-namespaces", "without-pid-ipc"); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := NewFromFlags(flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conf.GoferNamespaceMode; got != GoferNamespaceModeWithoutPIDIPC {
+		t.Fatalf("GoferNamespaceMode = %q, want %q", got, GoferNamespaceModeWithoutPIDIPC)
+	}
+	conf.RootDir = ""
+	if got, want := conf.ToFlags(), []string{"--EXPERIMENTAL-gofer-namespaces=without-pid-ipc"}; !slices.Equal(got, want) {
+		t.Errorf("ToFlags() = %q, want %q", got, want)
+	}
+	if err := flags.Set("EXPERIMENTAL-gofer-namespaces", "unsafe"); err == nil {
+		t.Fatal("invalid gofer namespace mode was accepted")
 	}
 }
 

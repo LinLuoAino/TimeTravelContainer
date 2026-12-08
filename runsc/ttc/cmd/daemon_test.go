@@ -491,6 +491,7 @@ func TestDaemonRequestOptionsUseServerDefaults(t *testing.T) {
 		dataRoot:              "/var/lib/ttc",
 		runtimePlatform:       "kvm",
 		unsafeNoHostIsolation: true,
+		experimentalGoferNamespaces: config.GoferNamespaceModeWithoutPIDIPC,
 		disableHostGSO:        true,
 		noCPUIDFaulting:       true,
 	}
@@ -512,6 +513,9 @@ func TestDaemonRequestOptionsUseServerDefaults(t *testing.T) {
 	}
 	if !opts.unsafeNoHostIsolation {
 		t.Error("unsafe-no-host-isolation daemon mode was not applied")
+	}
+	if opts.experimentalGoferNamespaces != server.experimentalGoferNamespaces {
+		t.Errorf("experimental gofer namespace mode=%q, want %q", opts.experimentalGoferNamespaces, server.experimentalGoferNamespaces)
 	}
 	if !opts.disableHostGSO {
 		t.Error("daemon host-GSO compatibility mode was not applied")

@@ -86,6 +86,7 @@ type options struct {
 	cpuFeatures           string
 	cpuTopology           string
 	unsafeNoHostIsolation bool
+	experimentalGoferNamespaces config.GoferNamespaceMode
 	disableHostGSO        bool
 	daemonSocket          string
 	direct                bool
@@ -6874,6 +6875,7 @@ type runtimeBackend struct {
 	cpuFeatures           string
 	cpuTopology           string
 	unsafeNoHostIsolation bool
+	experimentalGoferNamespaces config.GoferNamespaceMode
 	disableHostGSO        bool
 	volumeCopyMode        ttcvolume.CopyMode
 	clientTERM            string
@@ -12341,6 +12343,9 @@ func (b *runtimeBackend) runtimeControlArgs() []string {
 	if b.unsafeNoHostIsolation {
 		args = append(args, "--rootless=false", "--unsafe-no-host-isolation=true")
 	}
+	if b.experimentalGoferNamespaces != "" && b.experimentalGoferNamespaces != config.GoferNamespaceModeFull {
+		args = append(args, "--EXPERIMENTAL-gofer-namespaces="+string(b.experimentalGoferNamespaces))
+	}
 	return args
 }
 
@@ -12369,6 +12374,9 @@ func (b *runtimeBackend) configuredRunscArgsForNetworkConfig(networkMode string,
 		args = append(args, "--rootless=false", "--unsafe-no-host-isolation=true")
 	} else {
 		args = append(args, "--rootless=true")
+	}
+	if b.experimentalGoferNamespaces != "" && b.experimentalGoferNamespaces != config.GoferNamespaceModeFull {
+		args = append(args, "--EXPERIMENTAL-gofer-namespaces="+string(b.experimentalGoferNamespaces))
 	}
 	args = append(args,
 		"--network="+networkMode,

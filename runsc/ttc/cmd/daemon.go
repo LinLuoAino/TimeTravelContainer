@@ -325,6 +325,7 @@ type daemonServer struct {
 	cpuTopologyMode       string
 	cpuTopology           string
 	unsafeNoHostIsolation bool
+	experimentalGoferNamespaces config.GoferNamespaceMode
 	disableHostGSO        bool
 	hostKernelRelease     string
 	dataRoot              string
@@ -2977,6 +2978,7 @@ func directBackend(opts options, stdin io.Reader, stdout, stderr io.Writer) *run
 		cpuFeatures:           opts.cpuFeatures,
 		cpuTopology:           opts.cpuTopology,
 		unsafeNoHostIsolation: opts.unsafeNoHostIsolation,
+		experimentalGoferNamespaces: opts.experimentalGoferNamespaces,
 		disableHostGSO:        opts.disableHostGSO,
 		clientTERM:            os.Getenv("TERM"),
 		progressTerminal:      progressTerminal,
@@ -4016,6 +4018,7 @@ func (s *daemonServer) optionsFromRequest() options {
 	opts.root = s.root
 	opts.runsc = s.runsc
 	opts.unsafeNoHostIsolation = runscNoHostIsolation(s.unsafeNoHostIsolation)
+	opts.experimentalGoferNamespaces = s.experimentalGoferNamespaces
 	opts.disableHostGSO = s.disableHostGSO
 	opts.disableSyscallPatching = s.noCPUIDFaulting
 	opts.runtimePlatform = s.runtimePlatform
@@ -4140,6 +4143,7 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 	socket := ""
 	runtimePlatform := defaultRuntimePlatform
 	unsafeNoHostIsolation := false
+	experimentalGoferNamespaces := config.GoferNamespaceModeFull
 	allowNetworkRoot := false
 	accessGroup := ""
 	clusterOpts := defaultDaemonClusterOptions()
@@ -4153,6 +4157,12 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 			args = args[1:]
 		case args[0] == "--unsafe-no-host-isolation":
 			unsafeNoHostIsolation = true
+			args = args[1:]
+		case strings.HasPrefix(args[0], "--EXPERIMENTAL-gofer-namespaces="):
+			if err := experimentalGoferNamespaces.Set(strings.TrimPrefix(args[0], "--EXPERIMENTAL-gofer-namespaces=")); err != nil {
+				fmt.Fprintf(stderr, "ttcd: %v\n", err)
+				return 2
+			}
 			args = args[1:]
 		case args[0] == "--allow-network-filesystem-root":
 			allowNetworkRoot = true
@@ -4198,6 +4208,10 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := errors.Join(validateNoCPUIDFaultingOption(clusterOpts), validateCPUTopologyOption(clusterOpts)); err != nil {
 		fmt.Fprintf(stderr, "ttcd: %v\n", err)
+		return 2
+	}
+	if clusterOpts.ControlOnly && experimentalGoferNamespaces != config.GoferNamespaceModeFull {
+		fmt.Fprintln(stderr, "ttcd: --EXPERIMENTAL-gofer-namespaces is not applicable to a control-only daemon")
 		return 2
 	}
 	if accessGroup != "" && clusterOpts.ControlHolder {
@@ -4448,7 +4462,10 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 	if warning := cpuProfileWithoutFaultingWarning(cpuProfile, runtimePlatform, hostSupportsCPUIDFaulting()); warning != "" && !clusterOpts.ControlHolder && !clusterOpts.ControlOnly {
 		fmt.Fprintln(stderr, "ttcd: warning: "+warning)
 	}
-	if err := serveDaemonWithCluster(socket, runtimePlatform, cpuProfile, cpuTopology, access, unsafeNoHostIsolation, kernelCompatibility, daemonDataRoot, roots.local, daemonRoot, daemonRunsc, manager.Capability(), clusterRuntime, gfx, stdout, stderr); err != nil {
+	if experimentalGoferNamespaces == config.GoferNamespaceModeWithoutPIDIPC {
+		fmt.Fprintln(stderr, "ttcd: warning: EXPERIMENTAL gofer compatibility mode omits PID and IPC namespaces; gofer isolation is reduced")
+	}
+	if err := serveDaemonWithCluster(socket, runtimePlatform, cpuProfile, cpuTopology, access, unsafeNoHostIsolation, experimentalGoferNamespaces, kernelCompatibility, daemonDataRoot, roots.local, daemonRoot, daemonRunsc, manager.Capability(), clusterRuntime, gfx, stdout, stderr); err != nil {
 		fmt.Fprintf(stderr, "ttcd: %v\n", err)
 		if errors.Is(err, errLeaseSelfFenced) {
 			fmt.Fprintln(stderr, "ttcd: restarting to wait for the cluster; this node's sandboxes stay stopped until it answers")
@@ -6797,10 +6814,10 @@ func serveDaemon(socket, runtimePlatform string, unsafeNoHostIsolation bool, ker
 	if err != nil {
 		return err
 	}
-	return serveDaemonWithCluster(socket, runtimePlatform, profile, cputopology.Topology{Mode: cputopology.Single}, daemonAccess{}, unsafeNoHostIsolation, kernelCompatibility, dataRoot, dataRoot, root, runsc, volumeCapability, nil, gfxHost{unconfined: unsafeNoHostIsolation}, stdout, stderr)
+	return serveDaemonWithCluster(socket, runtimePlatform, profile, cputopology.Topology{Mode: cputopology.Single}, daemonAccess{}, unsafeNoHostIsolation, config.GoferNamespaceModeFull, kernelCompatibility, dataRoot, dataRoot, root, runsc, volumeCapability, nil, gfxHost{unconfined: unsafeNoHostIsolation}, stdout, stderr)
 }
 
-func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPUProfile, cpuTopology cputopology.Topology, access daemonAccess, unsafeNoHostIsolation bool, kernelCompatibility hostKernelCompatibility, dataRoot, localRoot, root, runsc string, volumeCapability ttcvolume.Capability, clusterRuntime *daemonClusterRuntime, gfx gfxHost, stdout, stderr io.Writer) (err error) {
+func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPUProfile, cpuTopology cputopology.Topology, access daemonAccess, unsafeNoHostIsolation bool, experimentalGoferNamespaces config.GoferNamespaceMode, kernelCompatibility hostKernelCompatibility, dataRoot, localRoot, root, runsc string, volumeCapability ttcvolume.Capability, clusterRuntime *daemonClusterRuntime, gfx gfxHost, stdout, stderr io.Writer) (err error) {
 	snapshotGraph, err := ttcsnapshot.Open(filepath.Join(localRoot, "catalog", "snapshot-graph"))
 	if err != nil {
 		return fmt.Errorf("opening TTC snapshot graph: %w", err)
@@ -6845,7 +6862,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 	// No daemon serves this root: remove what outlived the processes it
 	// served.
 	sweepDaemonFiles(newDaemonLayout(dir), root, func(id string) error {
-		backend := &runtimeBackend{root: root, runsc: runsc, unsafeNoHostIsolation: runscNoHostIsolation(unsafeNoHostIsolation)}
+		backend := &runtimeBackend{root: root, runsc: runsc, unsafeNoHostIsolation: runscNoHostIsolation(unsafeNoHostIsolation), experimentalGoferNamespaces: experimentalGoferNamespaces}
 		_, err := backend.command("delete", "--force", id)
 		return err
 	}, stderr)
@@ -6880,6 +6897,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 		noCPUIDFaulting:       cpuProfile.NoCPUIDFaulting,
 		access:                access,
 		unsafeNoHostIsolation: unsafeNoHostIsolation,
+		experimentalGoferNamespaces: experimentalGoferNamespaces,
 		disableHostGSO:        kernelCompatibility.disableHostGSO,
 		hostKernelRelease:     kernelCompatibility.release,
 		dataRoot:              dataRoot,
@@ -7087,6 +7105,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 			cpuFeatures:           server.cpuFeatures,
 			cpuTopology:           server.cpuTopology,
 			unsafeNoHostIsolation: runscNoHostIsolation(server.unsafeNoHostIsolation),
+			experimentalGoferNamespaces: server.experimentalGoferNamespaces,
 			disableHostGSO:        server.disableHostGSO,
 			// A cluster whose nodes need no CPUID faulting runs them so.
 			disableSyscallPatching: server.noCPUIDFaulting,
@@ -7859,8 +7878,9 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 			"cpu_profile":              s.cpuProfileName,
 			"cpu_features":             strings.Split(s.cpuFeatures, ","),
 			"cpu_topology":             s.cpuTopologyMode,
-			"isolation_mode":           daemonIsolationMode(s.unsafeNoHostIsolation),
-			"unsafe_no_host_isolation": s.unsafeNoHostIsolation,
+			"isolation_mode":               daemonIsolationMode(s.unsafeNoHostIsolation),
+			"experimental_gofer_namespaces": s.experimentalGoferNamespaces,
+			"unsafe_no_host_isolation":     s.unsafeNoHostIsolation,
 			"host_kernel_release":      s.hostKernelRelease,
 			"host_gso_enabled":         !s.disableHostGSO,
 			"host_cpuid_faulting":      hostSupportsCPUIDFaulting(),
@@ -9812,7 +9832,7 @@ func exchangeDaemon(conn net.Conn, request daemonRequest, stdin io.Reader, stdou
 	}
 }
 
-func startDaemonProcess(socket, runtimePlatform string, unsafeNoHostIsolation bool, accessGroup string, clusterOpts daemonClusterOptions) (string, <-chan error, error) {
+func startDaemonProcess(socket, runtimePlatform string, unsafeNoHostIsolation bool, experimentalGoferNamespaces config.GoferNamespaceMode, accessGroup string, clusterOpts daemonClusterOptions) (string, <-chan error, error) {
 	if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
 		return "", nil, fmt.Errorf("creating daemon directory: %w", err)
 	}
@@ -9836,6 +9856,9 @@ func startDaemonProcess(socket, runtimePlatform string, unsafeNoHostIsolation bo
 	commandArgs := []string{"--socket", socket}
 	if accessGroup != "" {
 		commandArgs = append(commandArgs, unsafeAccessHostGroupOption, accessGroup)
+	}
+	if experimentalGoferNamespaces != config.GoferNamespaceModeFull {
+		commandArgs = append(commandArgs, "--EXPERIMENTAL-gofer-namespaces="+string(experimentalGoferNamespaces))
 	}
 	if !clusterOpts.ControlOnly {
 		commandArgs = append(commandArgs, "--platform", runtimePlatform, "--cpu-profile", clusterOpts.CPUProfileMode)
@@ -9946,7 +9969,7 @@ func reportDaemonStartupWarnings(stderr io.Writer, logPath string) {
 		return
 	}
 	for _, line := range strings.Split(string(log), "\n") {
-		if strings.Contains(line, "disabling host GSO") || strings.Contains(line, daemonCPUTopologyWarning) || strings.Contains(line, "this host has no CPUID faulting") {
+		if strings.Contains(line, "disabling host GSO") || strings.Contains(line, daemonCPUTopologyWarning) || strings.Contains(line, "this host has no CPUID faulting") || strings.Contains(line, "EXPERIMENTAL gofer compatibility mode") {
 			fmt.Fprintln(stderr, line)
 		}
 	}
@@ -9983,6 +10006,12 @@ func runDaemonControl(opts options, args []string, stdout, stderr io.Writer) int
 				startArgs = startArgs[1:]
 			case startArgs[0] == "--unsafe-no-host-isolation":
 				opts.unsafeNoHostIsolation = true
+				startArgs = startArgs[1:]
+			case startArgs[0] == "--EXPERIMENTAL-gofer-namespaces=without-pid-ipc":
+				opts.experimentalGoferNamespaces = config.GoferNamespaceModeWithoutPIDIPC
+				startArgs = startArgs[1:]
+			case startArgs[0] == "--EXPERIMENTAL-gofer-namespaces=full":
+				opts.experimentalGoferNamespaces = config.GoferNamespaceModeFull
 				startArgs = startArgs[1:]
 			default:
 				if consumed, err := consumeDaemonCPUOption(startArgs, &clusterOpts); consumed != 0 || err != nil {
@@ -10041,7 +10070,7 @@ func runDaemonControl(opts options, args []string, stdout, stderr io.Writer) int
 		args = args[:1]
 	}
 	if len(args) != 1 {
-		fmt.Fprintf(stderr, "ttc: usage: ttc daemon start [--platform %s] [isolation/volume/cluster options]|status|stop|requests|request inspect|request resolve\n", runtimePlatformFlagUsage())
+		fmt.Fprintf(stderr, "ttc: usage: ttc daemon start [--platform %s] [--EXPERIMENTAL-gofer-namespaces=full|without-pid-ipc] [isolation/volume/cluster options]|status|stop|requests|request inspect|request resolve\n", runtimePlatformFlagUsage())
 		return 2
 	}
 	action := args[0]
@@ -10062,7 +10091,7 @@ func runDaemonControl(opts options, args []string, stdout, stderr io.Writer) int
 		if opts.unsafeNoHostIsolation {
 			fmt.Fprintln(stderr, "ttc: warning: "+daemonNoHostIsolationWarning)
 		}
-		logPath, processDone, err := startDaemonProcess(opts.daemonSocket, opts.runtimePlatform, opts.unsafeNoHostIsolation, accessGroup, clusterOpts)
+		logPath, processDone, err := startDaemonProcess(opts.daemonSocket, opts.runtimePlatform, opts.unsafeNoHostIsolation, opts.experimentalGoferNamespaces, accessGroup, clusterOpts)
 		if err != nil {
 			fmt.Fprintf(stderr, "ttc: %v\n", err)
 			return 1

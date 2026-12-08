@@ -1903,11 +1903,9 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 
 	// Enter new namespaces to isolate from the rest of the system. Don't unshare
 	// cgroup because gofer is added to a cgroup in the caller's namespace.
-	nss := []specs.LinuxNamespace{
-		{Type: specs.IPCNamespace},
-		{Type: specs.MountNamespace},
-		{Type: specs.PIDNamespace},
-		{Type: specs.UTSNamespace},
+	nss := goferNamespaces(conf.GoferNamespaceMode)
+	if conf.GoferNamespaceMode == config.GoferNamespaceModeWithoutPIDIPC {
+		log.Warningf("EXPERIMENTAL: gofer is not isolated by PID or IPC namespaces; use only with trusted workloads")
 	}
 	var goferNetNS *specs.LinuxNamespace
 	var goferNetNSFile *os.File
@@ -2036,6 +2034,22 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 
 	return sandEnds, goferFilestores, devSandEnd, mountsSand, nil
+}
+
+// goferNamespaces returns the host namespaces requested for a gofer process.
+func goferNamespaces(mode config.GoferNamespaceMode) []specs.LinuxNamespace {
+	nss := []specs.LinuxNamespace{
+		{Type: specs.IPCNamespace},
+		{Type: specs.MountNamespace},
+		{Type: specs.PIDNamespace},
+		{Type: specs.UTSNamespace},
+	}
+	if mode == config.GoferNamespaceModeWithoutPIDIPC {
+		nss = slices.DeleteFunc(nss, func(ns specs.LinuxNamespace) bool {
+			return ns.Type == specs.IPCNamespace || ns.Type == specs.PIDNamespace
+		})
+	}
+	return nss
 }
 
 // goferNetworkNamespace returns the network namespace that the gofer process

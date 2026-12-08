@@ -864,6 +864,36 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
+func TestGoferNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode config.GoferNamespaceMode
+		want []specs.LinuxNamespaceType
+	}{
+		{
+			name: "default",
+			mode: config.GoferNamespaceModeFull,
+			want: []specs.LinuxNamespaceType{specs.IPCNamespace, specs.MountNamespace, specs.PIDNamespace, specs.UTSNamespace},
+		},
+		{
+			name: "without PID and IPC",
+			mode: config.GoferNamespaceModeWithoutPIDIPC,
+			want: []specs.LinuxNamespaceType{specs.MountNamespace, specs.UTSNamespace},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := goferNamespaces(tc.mode)
+			gotTypes := make([]specs.LinuxNamespaceType, 0, len(got))
+			for _, ns := range got {
+				gotTypes = append(gotTypes, ns.Type)
+			}
+			if !slices.Equal(gotTypes, tc.want) {
+				t.Errorf("goferNamespaces(%q) = %v, want %v", tc.mode, gotTypes, tc.want)
+			}
+		})
+	}
+}
+
 func TestGoferWillNeedHostRPCForMissingIDMap(t *testing.T) {
 	missingIDMap := func(string) ([]specs.LinuxIDMapping, error) {
 		return nil, os.ErrNotExist

@@ -1062,9 +1062,10 @@ func TestJSON(t *testing.T) {
 	}{
 		{
 			cg: &cgroupV1{
-				Name:    "foobar",
-				Parents: map[string]string{"hello": "world"},
-				Own:     map[string]bool{"parent": true},
+				Name:        "foobar",
+				Parents:     map[string]string{"hello": "world"},
+				Mountpoints: map[string]string{"memory": "/dev/memcg"},
+				Own:         map[string]bool{"parent": true},
 			},
 		},
 		{
@@ -1104,6 +1105,23 @@ func TestJSON(t *testing.T) {
 			if _, ok := out.Cgroup.(*cgroupV2); !ok {
 				t.Errorf("cgroup incorrectly deserialized from JSON: got %v, want %v", out.Cgroup, tc.cg)
 			}
+		}
+	}
+}
+
+func TestParseCgroupV1Mountpoints(t *testing.T) {
+	mountinfo := `41 35 0:36 / /dev/cpuset rw shared:16 - cgroup none rw,cpuset,noprefix,cpuset_v2_mode
+42 35 0:37 / /dev/memcg rw shared:17 - cgroup none rw,memory
+43 35 0:38 / /dev/cpu\040acct rw shared:18 - cgroup none rw,cpu,cpuacct`
+	got := parseCgroupV1Mountpoints(strings.NewReader(mountinfo))
+	for controllerName, want := range map[string]string{
+		"cpuset":  "/dev/cpuset",
+		"memory":  "/dev/memcg",
+		"cpu":     "/dev/cpu acct",
+		"cpuacct": "/dev/cpu acct",
+	} {
+		if got[controllerName] != want {
+			t.Errorf("mountpoint for %q = %q, want %q", controllerName, got[controllerName], want)
 		}
 	}
 }

@@ -20,6 +20,7 @@
 package container
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -234,6 +235,10 @@ func (rpc *goferToHostRPC) OpenMount(reqArg *OpenMountArgs, res *OpenMountResult
 // e.g. to open mounts that it cannot open itself (which need capabilities in
 // the initial user namespace, or different permissions).
 func goferWillNeedHostRPC(spec *specs.Spec) (bool, error) {
+	return goferWillNeedHostRPCWithMappings(spec, getIdentityMapping)
+}
+
+func goferWillNeedHostRPCWithMappings(spec *specs.Spec, getMappings func(string) ([]specs.LinuxIDMapping, error)) (bool, error) {
 	if slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool {
 		return specutils.IsIDMappedMount(m) || strings.HasPrefix(m.Source, "/proc/")
 	}) {
@@ -241,8 +246,14 @@ func goferWillNeedHostRPC(spec *specs.Spec) (bool, error) {
 	}
 	allIDs := []specs.LinuxIDMapping{{ContainerID: 0, HostID: 0, Size: math.MaxUint32}}
 	for _, mapFileName := range []string{"uid_map", "gid_map"} {
-		mappings, err := getIdentityMapping(mapFileName)
+		mappings, err := getMappings(mapFileName)
 		if err != nil {
+			// Some Android procfs mounts omit uid_map/gid_map entirely. Treat
+			// unknown mappings conservatively: the host may need to open mounts
+			// on the gofer's behalf.
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
 			return false, err
 		}
 		if !slices.Equal(mappings, allIDs) {

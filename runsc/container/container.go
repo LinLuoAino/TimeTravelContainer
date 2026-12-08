@@ -2544,7 +2544,7 @@ func getIdentityMapping(mapFileName string) ([]specs.LinuxIDMapping, error) {
 	mapFile := path.Join("/proc/self", mapFileName)
 	file, err := os.Open(mapFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open %s: %v", mapFile, err)
+		return nil, fmt.Errorf("failed to open %s: %w", mapFile, err)
 	}
 	defer file.Close()
 

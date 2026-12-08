@@ -864,6 +864,33 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
+func TestGoferWillNeedHostRPCForMissingIDMap(t *testing.T) {
+	missingIDMap := func(string) ([]specs.LinuxIDMapping, error) {
+		return nil, os.ErrNotExist
+	}
+	for _, tc := range []struct {
+		name string
+		spec *specs.Spec
+	}{
+		{name: "no userns", spec: &specs.Spec{Linux: &specs.Linux{}}},
+		{name: "identity userns", spec: &specs.Spec{Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{{Type: specs.UserNamespace}},
+			UIDMappings: []specs.LinuxIDMapping{{ContainerID: 0, HostID: 0, Size: math.MaxUint32}},
+			GIDMappings: []specs.LinuxIDMapping{{ContainerID: 0, HostID: 0, Size: math.MaxUint32}},
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := goferWillNeedHostRPCWithMappings(tc.spec, missingIDMap)
+			if err != nil {
+				t.Fatalf("goferWillNeedHostRPCWithMappings failed: %v", err)
+			}
+			if !got {
+				t.Error("goferWillNeedHostRPCWithMappings = false, want conservative true")
+			}
+		})
+	}
+}
+
 func TestGoferWillNeedHostRPC(t *testing.T) {
 	allIDs := []specs.LinuxIDMapping{{ContainerID: 0, HostID: 0, Size: math.MaxUint32}}
 	uidMappings, err := getIdentityMapping("uid_map")
